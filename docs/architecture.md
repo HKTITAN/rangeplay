@@ -117,13 +117,25 @@ On the dev server's simulated network (40 ms latency, 3 MB/s per response), load
 
 The cost: changing one small file re-downloads its pack (up to `--pack-max`), not just the file.
 
-**Append-only store with a journal.** `data.bin` only grows: a fetch reserves room at the end and streams into it.
+**Append-only store with a journal.** `data.bin` grows at its end: a fetch reserves room there and streams into it.
 `journal.bin` records which block lives where, and is written only after the data it points to is flushed. Entries
-are 32 bytes, so none straddles a disk page. Each carries a checksum and the store's generation (new at every reset),
-and the journal is reset before the data. Damaged or stale entries are dropped, and the journal is rewritten without
-them. A crash or a closed tab can lose recent blocks, but never index unwritten data. On load, entries for files not in the current
-manifest are dead space. When more than half of a store over 64 MB is dead, it starts over. Real compaction is on the
-roadmap.
+are 32 bytes, so none straddles a disk page. Each carries a checksum and the store's generation, and the journal is
+reset before the data. The journal is replaced atomically: the new entries, under a new generation, are written behind
+the old ones, then the header switches generation. Damaged or stale entries are dropped that way. A crash or a closed
+tab can lose recent blocks, but never index unwritten data.
+
+On load, entries for files not in the current manifest are dead space. When at least 16 MB and a quarter of the store
+is dead, or the store becomes full, it is compacted in place. The first step rewrites the journal without the dead
+entries. Each later step moves the highest live blocks, a few MB at a time, into the lowest holes, flushes them, and
+commits a new journal. The last step truncates `data.bin`. Compaction works in place rather than through a second
+file because it is most needed when the quota is tightest, and a second file would need that much more disk at that
+moment. Steps run one per task, so reads are served between them; the cost is that every step rewrites the whole
+journal. The store is consistent after every step: a compaction cut short by a crash or a closed tab leaves either the
+old layout or the new one. Blocks already moved stay put, and the next owner of the store recomputes the dead space
+and starts again. Compaction never grows `data.bin`, but each step needs room for one more copy of the live journal (32
+bytes per block). The store's soft limit, 80% of the origin's quota estimate, makes the store full and triggers
+compaction while that room still exists. If the browser refuses even that, compaction is abandoned and the store stays
+as it is, still correct, rather than risk losing cached blocks.
 
 **One tab owns the store.** Sync access handles are exclusive. A Web Lock decides which tab gets the persistent store;
 a second tab falls back to an in-memory cache instead of waiting forever. At `pagehide` the page hands the store back:
