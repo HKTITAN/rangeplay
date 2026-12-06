@@ -182,6 +182,11 @@ small files loaded in 0.5 s instead of 2.2 s, and the host stored 20 objects ins
 ([architecture.md](docs/architecture.md#decisions-and-why), "Packs for small files"). `rangeplay inspect` tells you
 when a manifest would gain from it.
 
+Add `--compress` to store objects as 64 KB deflate blocks that a range read can still reach one at a time: the IO
+worker fetches only the blocks a read covers and inflates them with the browser's own `DecompressionStream`. LibreQuake
+goes from 210 MB to 92 MB on the wire, Freedoom from 55 MB to 21 MB. Without the flag, `pack` writes exactly what 0.2
+wrote ([deploying.md](docs/deploying.md#compressing-the-data)).
+
 **2. Start it from the page.**
 
 ```js
@@ -259,6 +264,11 @@ start slowly, and says what to change: isolation headers, byte ranges, an HTML f
 compression on the fly, caching, CORS and the boot set. `rangeplay mirror <manifest URL> --out <dir>` makes a verified,
 resumable copy of a published game, to move it to another host.
 
+**6. Start offline (optional).** `registerOffline()` from `rangeplay/offline` installs a service worker that keeps the
+page, the runtime, the engine and the manifest, so a game played once starts again with no network. Game data still
+comes from the store, never from the service worker's cache. The demos turn it on;
+[deploying.md](docs/deploying.md#offline-start) has the header it needs and how updates are picked up.
+
 ## Browser requirements
 
 | Needs                                   | For                                       | Without it                                                 |
@@ -278,23 +288,33 @@ tests all of the above on a player's device and makes a report to paste into an 
 
 ## Status and limits
 
-This is version 0.2, and experimental. What is tested:
+This is version 0.3, and experimental. What is tested:
 
 - The IO path end to end in Node: real HTTP, engine threads in `worker_threads`, both stores, 503 storms, stalled
-  and misbehaving servers, damaged caches, cache reuse across sessions and versions, boot sets and hints, packs.
+  and misbehaving servers, damaged caches, cache reuse across sessions and versions, boot sets and hints, packs,
+  compressed blocks (ranges across block edges, raw blocks, damaged blocks).
+- Store compaction: the space old versions hold is reclaimed in bounded steps while the engine keeps reading. A crash
+  was simulated at every disk operation, torn writes included (870 cases): no flushed block was lost and no wrong
+  bytes were read.
+- Offline start in Chromium: tile-world and Freedoom start with the network off after one visit, still
+  cross-origin isolated, and pick up a new engine and manifest once back online.
 - The tools against real and deliberately broken hosts: `verify` on damaged, truncated and missing objects, `mirror`
   resuming interrupted and damaged downloads, `doctor` on hosts that drop isolation headers, ignore ranges, compress
   responses or answer with an HTML fallback page.
 - The C header natively (6 threads, 18,000 reads; 200,000 ring records) with `-Wall -Wextra -Werror`.
-- Real engines through the C header: the Doom and Quake engines built with Emscripten in CI, and played in Chromium.
-  All 54 LibreQuake maps load and its three demos play in a headless build of the same engine.
+- Real engines through the C header: the Doom and Quake engines built with Emscripten in CI, and played in Chromium,
+  with music: an OPL synth for Freedoom's MIDI, and LibreQuake's Ogg Vorbis tracks on the engine's CD-track commands.
+  In CI, a headless build of the same Quake engine loads all 54 LibreQuake maps, decodes their music and plays the
+  three demos.
 
 Not done yet:
 
-- Music in the Freedoom and LibreQuake examples. Their sound effects play; Doom's music is MIDI and needs a
-  synthesizer, and LibreQuake's is Ogg Vorbis, which the 1996 Quake engine cannot play.
-- Store compaction. Space held by old versions is only reclaimed when more than half of a large store is dead.
-- Per-block compression, and offline start (a service worker for the page itself).
+- Store compaction on real browser storage. It is tested on Node files and on in-memory handles that model
+  durability, not on OPFS in a browser.
+- Firefox and Safari, for offline start and music as for everything else.
+- The demos ship uncompressed; `--compress` is not on in their builds yet.
+- Range requests still wake the offline service worker before it passes them on; skipping it for them needs static
+  routing.
 
 ## Prior art
 
