@@ -5,7 +5,8 @@
  * the CDN a range at a time, as the engine asks for them, and cached on the device: a map is downloaded when it loads,
  * and data the engine never asks for (other maps, colored-light files this renderer does not use) is never downloaded.
  * Frames (8-bit pixels plus the palette) go to the GPU worker through the command ring, sound to the page's AudioWorklet
- * through the audio ring, and keys and mouse movement come from the input ring.
+ * through the audio ring, and keys and mouse movement come from the input ring. The music (cdaudio.c, music_ogg.c) is
+ * Ogg Vorbis, streamed through the same reads and mixed into the same ring.
  *
  * This file replaces sys_null.c, vid_null.c, snd_null.c and quakegeneric.c in the build (see build-wasm.js). Sound is
  * mixed by id's own snd_dma.c, snd_mem.c and snd_mix.c; this file is their "DMA" driver. It is MIT-licensed like the
@@ -34,8 +35,8 @@
 
 #define OP_FRAME (RP_OP_USER + 0) /* [u32 width][u32 height][256 x u32 palette, RGBA][width * height palette indices] */
 #define RING_BYTES (8u << 20)
-#define AUDIO_RATE 22050  /* Quake's sounds are 11 kHz; the browser resamples to the device */
-#define AUDIO_FRAMES 8192u /* ring capacity, 0.37 s: Quake mixes 0.1 s ahead */
+#define AUDIO_RATE 44100   /* the music's rate; Quake's sounds are 11 kHz, and the browser resamples to the device */
+#define AUDIO_FRAMES 16384u /* ring capacity, 0.37 s: Quake mixes 0.1 s ahead */
 #define HUNK_BYTES (96 << 20)
 
 void *rp_ctl, *rp_gpu, *rp_input, *rp_audio;
@@ -294,12 +295,14 @@ void D_EndDirectRect(int x, int y, int width, int height) {
   (void)x, (void)y, (void)width, (void)height;
 }
 
-/* ---- sound: id's mixer paints into a circular "DMA" buffer; this driver copies what it painted into the audio ring ---- */
+/* ---- sound: id's mixer paints into a circular "DMA" buffer; this driver copies what it painted into the audio ring,
+ * with the music (cdaudio.c) added. ---- */
 
-#define DMA_SAMPLES 16384 /* 16-bit samples, both channels: 8192 frames */
+#define DMA_SAMPLES 32768 /* 16-bit samples, both channels: 16384 frames */
 static short dma_buffer[DMA_SAMPLES];
 static uint32_t submitted; /* frames written to the audio ring */
 extern int paintedtime;
+void CDAudio_Mix(float *out, uint32_t frames, uint32_t rate); /* cdaudio.c: adds the music */
 
 qboolean SNDDMA_Init(void) {
   shm = &sn;
@@ -332,6 +335,8 @@ void SNDDMA_Submit(void) {
       out[i * 2] = dma_buffer[at] / 32768.0f;
       out[i * 2 + 1] = dma_buffer[at + 1] / 32768.0f;
     }
+    CDAudio_Mix(out, n, AUDIO_RATE);
+    for (uint32_t i = 0; i < n * 2; i++) out[i] = out[i] > 1 ? 1 : out[i] < -1 ? -1 : out[i];
     uint32_t wrote = rp_audio_write(rp_audio, out, n);
     submitted += wrote;
     if (wrote < n) break;

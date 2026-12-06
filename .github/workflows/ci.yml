@@ -40,3 +40,4 @@ jobs:
           version: latest
       - run: node examples/quake/build-wasm.js
       - run: node examples/quake/build.js
+      - run: node examples/quake/headless/run.js   # every map loads, every demo plays, every map's track decodes

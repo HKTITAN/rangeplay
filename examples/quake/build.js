@@ -14,9 +14,9 @@ const LIBREQUAKE = {
   url: 'https://github.com/lavenderdotpet/LibreQuake/releases/download/v0.09-beta/full.zip',
   sha256: '623e463b35811216244f9ba15e0c45abc1765288650b5e3d36a899b35e4bcf3d',
 };
-// What the engine can use: the two paks (the campaign), the deathmatch maps and the small config files. Left out: the
-// music (Ogg Vorbis, which this 1996 engine cannot play) and the project's artwork.
-const GAME = /^full\/(id1\/(pak\d\.pak|[^/]+\.cfg|maps\/[^/]+))$/;
+// What the engine can use: the two paks (the campaign), the deathmatch maps, the small config files and the music (Ogg
+// Vorbis, which cdaudio.c plays as the CD tracks). Left out: the project's artwork.
+const GAME = /^full\/(id1\/(pak\d\.pak|[^/]+\.cfg|maps\/[^/]+|music\/track\d+\.ogg))$/;
 const LICENSES = {
   'full/id1/docs/COPYING': 'COPYING.txt',                                // BSD-3-Clause: maps, models, textures, sounds
   'full/id1/docs/CREDITS': 'CREDITS.txt',

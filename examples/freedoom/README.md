@@ -11,7 +11,13 @@ Everything rangeplay-specific is in one file:
 - **[platform.c](platform.c):** the engine's platform layer. It provides the WAD file class (open and read through
   `rp_read`), frame output through the command ring, sound effects through the audio ring, keyboard and
   pointer-locked mouse input from the input ring, and the clock. The sound effects come from an 8-channel 48 kHz
-  mixer; sounds load from the WAD the first time they play. There is no music: Doom's music is MIDI.
+  mixer; sounds load from the WAD the first time they play.
+- **[music.c](music.c):** the music. Freedoom's songs are MIDI files (Doom's own MUS format plays too). A small
+  sequencer plays them on an emulated OPL3, the FM chip of the Sound Blaster cards Doom was made for, with the
+  instruments from the WAD's `GENMIDI` lump. The chip is [Nuked OPL3](https://github.com/nukeykt/Nuked-OPL3), compiled
+  in. The music renders inside the sound-effects mixer and goes into the same audio ring, so the page's volume, mute
+  and start-on-first-gesture apply to both, and the song advances only as audio is played. The game's Music Volume
+  setting works as in Doom.
 - **[engine.js](engine.js):** the engine worker. It loads the Emscripten module, hands its memory to rangeplay's
   workers (`attachWasm`), registers the manifest's files with the engine, and calls `main()`.
 - **[gpu.js](gpu.js):** uploads each frame to a texture and draws it at 4:3 (WebGPU, or a 2D canvas).
@@ -47,7 +53,8 @@ node examples/freedoom/build-wasm.js
 ```
 
 This rebuilds `wasm/doom.js` and `wasm/doom.wasm` (needs Emscripten; set `EMSDK`). It fetches doomgeneric at a pinned
-commit and compiles it with `platform.c`. The output is committed, so the demo builds without Emscripten.
+commit and two Nuked OPL3 files at a pinned commit (SHA-256 checked), and compiles them with `platform.c` and
+`music.c`. The output is committed, so the demo builds without Emscripten.
 
 ## Lessons from the port
 
@@ -58,6 +65,11 @@ commit and compiles it with `platform.c`. The output is committed, so the demo b
   `rp_alloc` rounds the size up, and `attachWasm` now refuses address 0.
 - **`emscripten_get_now()` counts from the Unix epoch in threaded builds.** Cast to a 32-bit millisecond counter, it
   saturates, so the engine's clock stops and it waits forever for its first tic. Count from the first call instead.
+- **Why an OPL3 and not a SoundFont.** A General MIDI SoundFont small enough to stream is still several megabytes, and
+  it would be one more file to fetch before the first note. The OPL3 needs no samples: its instruments are 36 bytes
+  each and already in the WAD, which ships a bank made for it. The emulator adds 23 KB to the engine, and it is the
+  sound the game was composed for. One detail to copy if you write your own: DMX, Doom's sound library, played every
+  note an octave above its MIDI number, and `GENMIDI` banks (Freedoom's too) are tuned with that in mind.
 - **Check the sound, not just the samples.** `game.audio()` reports frames played, underruns and the peak level that
   reached the worklet.
 - **Find hangs with `game.debug()`.** It shows what the IO worker and GPU worker see in shared memory: whether an
@@ -69,5 +81,8 @@ commit and compiles it with `platform.c`. The output is committed, so the demo b
   build copies its `COPYING.txt` and `CREDITS.txt` next to the data it serves.
 - The Doom engine source is GPL-2.0 (id Software; [doomgeneric](https://github.com/ozkl/doomgeneric) by ozkl, based
   on Chocolate Doom). The compiled `wasm/doom.wasm` is therefore GPL-2.0. Its source is doomgeneric at commit
-  `dcb7a8dbc7a16ce3dda29382ac9aae9d77d21284` plus `platform.c`, and `build-wasm.js` reproduces it.
-- `platform.c`, `engine.js`, `gpu.js`, `main.js` and the build scripts are MIT, like the rest of rangeplay.
+  `dcb7a8dbc7a16ce3dda29382ac9aae9d77d21284` plus `platform.c`, `music.c` and Nuked OPL3, and `build-wasm.js`
+  reproduces it.
+- [Nuked OPL3](https://github.com/nukeykt/Nuked-OPL3) (nukeykt) is LGPL-2.1-or-later, compiled in from commit
+  `765ec962e473aeb767e4cba74ffdc8f588ffbfe8`; the LGPL allows it in the GPL-2.0 program.
+- `platform.c`, `music.c`, `engine.js`, `gpu.js`, `main.js` and the build scripts are MIT, like the rest of rangeplay.

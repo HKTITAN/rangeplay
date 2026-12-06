@@ -1,5 +1,5 @@
-// Builds Quake (quakegeneric, GPL-2.0, plus id Software's sound mixer) with rangeplay's platform layer into
-// examples/quake/wasm/.
+// Builds Quake (quakegeneric, GPL-2.0, plus id Software's sound mixer) with rangeplay's platform layer and its Ogg Vorbis
+// CD music (cdaudio.c, music_ogg.c, decoding with stb_vorbis) into examples/quake/wasm/.
 //   node examples/quake/build-wasm.js        (needs Emscripten: emcc on PATH, or EMSDK set)
 // The output is committed, so the demo builds without Emscripten; rebuild it after changing platform.c or engine.patch.
 
@@ -9,6 +9,7 @@ import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { download } from '../shared/fetch.js';
+import { SOURCES } from './sources.js';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const root = join(here, '..', '..');
@@ -20,13 +21,11 @@ const ID_SOUND = {
   'snd_mem.c': '6d6626624232b9e92037750642249fc15e4278eea3ee8cb6f95870aebc8b8d11',
   'snd_mix.c': 'f3c417099df02fc065bcfc8dc2cd77bad1c05a93a809e57fd32b4f2d29a5df35',
 };
-
-// quakegeneric's meson.build, minus sys_null, vid_null, snd_null and its main loop (platform.c replaces them)
-const SOURCES = `cd_null chase cl_demo cl_input cl_main cl_parse cl_tent cmd common console crc cvar d_edge d_fill d_init
-  d_modech d_part d_polyse d_scan d_sky d_sprite d_surf d_vars d_zpoint draw host_cmd host in_null keys mathlib menu
-  model net_loop net_main net_none net_vcr nonintel pr_cmds pr_edict pr_exec r_aclip r_alias r_bsp r_draw r_edge
-  r_efrag r_light r_main r_misc r_part r_sky r_sprite r_surf r_vars sbar screen sv_main sv_move sv_phys sv_user view
-  wad world zone`.split(/\s+/);
+// The music's decoder: stb_vorbis by Sean Barrett (public domain, or MIT), one file at a pinned commit
+const STB_VORBIS = {
+  url: 'https://raw.githubusercontent.com/nothings/stb/6b5799bae8a1fe3792691ef4b72ae26434c3e799/stb_vorbis.c',
+  sha256: '97a8febc738e6a29fafc8d8bc557c7f17ad3db7ba6544485f59395cc6008b764',
+};
 
 function git(args, cwd) {
   execFileSync('git', args, { cwd, stdio: 'inherit' });
@@ -57,6 +56,8 @@ git(['apply', '--whitespace=nowarn', join(here, 'engine.patch')], src);
 
 const sound = join(here, '.build', 'id-sound');
 for (const [name, sha256] of Object.entries(ID_SOUND)) await download(ID_QUAKE + name, join(sound, name), sha256);
+const stb = join(here, '.build', 'stb');
+await download(STB_VORBIS.url, join(stb, 'stb_vorbis.c'), STB_VORBIS.sha256);
 
 const emsdk = process.env.EMSDK;
 const emcc = emsdk ? join(emsdk, 'upstream', 'emscripten', process.platform === 'win32' ? 'emcc.exe' : 'emcc') : 'emcc';
@@ -69,8 +70,8 @@ await mkdir(out, { recursive: true });
 const args = [
   ...SOURCES.map((s) => join(qg, s + '.c')),
   ...Object.keys(ID_SOUND).map((s) => join(sound, s)),
-  join(here, 'platform.c'),
-  '-I', qg, '-I', join(root, 'native'),
+  join(here, 'platform.c'), join(here, 'cdaudio.c'), join(here, 'music_ogg.c'),
+  '-I', qg, '-I', join(root, 'native'), '-I', stb,
   '-std=gnu99',                                // 1996 C: false and true are an enum, not C23 keywords
   '-O2', '-w', ...(process.env.DEBUG_WASM ? ['--profiling-funcs', '-sASSERTIONS=1', ...(process.env.DEBUG_WASM === 'ubsan' ? ['-fsanitize=undefined', '-g'] : [])] : []),
   '-pthread', '-sPROXY_TO_PTHREAD',            // main() runs in a pthread, where rp_read may block
@@ -84,6 +85,6 @@ const args = [
   '-sEXPORTED_RUNTIME_METHODS=wasmMemory,HEAPU32,FS,callMain,ccall',
   '-o', join(out, 'quake.js'),
 ];
-console.log('compiling ' + (SOURCES.length + 4) + ' files with ' + emcc);
+console.log('compiling ' + (SOURCES.length + 6) + ' files with ' + emcc);
 execFileSync(emcc, args, { stdio: 'inherit', env });
 console.log('wrote examples/quake/wasm/quake.js and quake.wasm');

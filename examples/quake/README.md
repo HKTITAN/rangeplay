@@ -30,9 +30,20 @@ level name also works, such as `?map=lq_e1m1`. The whole game is not installed i
 - **[platform.c](platform.c):** the engine's platform layer. Everything rangeplay-specific in the engine is in this file:
   - **Files:** the game's files are read through `rp_read`. `config.cfg` and saved games stay in memory.
   - **Video:** 8-bit frames, plus the palette, go through the command ring.
-  - **Sound:** the audio ring is the "DMA buffer" behind id's own mixer.
+  - **Sound:** the audio ring is the "DMA buffer" behind id's own mixer, at 44.1 kHz. The music is added as each
+    piece of the mix goes into the ring.
   - **Input:** keys and pointer-locked mouse movement come from the input ring.
   - **Main loop and clock.**
+- **[cdaudio.c](cdaudio.c) and [music_ogg.c](music_ogg.c):** the music. LibreQuake's soundtrack is ten Ogg Vorbis
+  tracks (29 MB), `music/track02.ogg` to `track11.ogg`, in place of the CD audio tracks Quake played in 1996.
+  `cdaudio.c` replaces the engine's empty CD driver: a map's `sounds` field (sent to the client as `svc_cdtrack`) and
+  the console's `cd play N`, `cd loop N`, `cd stop`, `cd pause`, `cd resume` and `cd info` play the matching file, as
+  later Quake ports do, and the menu's CD Music Volume (`bgmvolume`) sets its volume. `music_ogg.c` decodes the track
+  with [stb_vorbis](https://github.com/nothings/stb) on a thread of its own, about 1.5 s ahead of the mixer. It opens
+  the track with `fopen`, which `platform.c` serves through `rp_read`, so the music streams from the store like every
+  other game file: a track downloads, at 12 KB/s of play, only when it plays, and a read that waits blocks the music
+  thread, not the game. The music goes into the same audio ring as the sound effects, so the page's volume, mute and
+  start-on-first-gesture apply to both.
 - **[engine.patch](engine.patch):** what the engine needed for LibreQuake (see below). It is GPL-2.0, like the code it changes.
 - **[engine.js](engine.js):** the engine worker. It loads the module, hands its memory to rangeplay's workers,
   registers the manifest's files, and calls `main()`.
@@ -57,8 +68,15 @@ as a crash deep in the renderer. `engine.patch` adds what the modern engines add
 - An `objerror` in a level's QuakeC removes the faulty entity instead of ending the game, as in FitzQuake. One level has
   such an entity.
 
-With the patch, all 54 maps load and all three demos play. A Node harness checks this headless (the engine built with
-`-sNODERAWFS`, reading the files from disk).
+With the patch, all 54 maps load and all three demos play. [`headless/run.js`](headless/run.js) checks this in CI: it
+builds the same patched engine with [`headless/headless.c`](headless/headless.c) in place of `platform.c` (no screen,
+sound or input, and `-sNODERAWFS` to read the game from disk), loads every map and runs it for five seconds of game
+time, plays each demo through as a timedemo, and decodes two seconds of each map's music track. It exits non-zero if
+anything fails or the engine reports an error.
+
+```bash
+node examples/quake/build-wasm.js && node examples/quake/build.js && node examples/quake/headless/run.js
+```
 
 ## Build
 
@@ -67,15 +85,15 @@ node examples/quake/build.js
 ```
 
 This downloads LibreQuake v0.09-beta (115 MB, SHA-256 checked), takes out the paks, the deathmatch maps and the
-configs, and packs them into `dist/`. The music is left out: it is Ogg Vorbis, which this engine can't play.
+configs and the music, and packs them into `dist/`.
 
 ```bash
 node examples/quake/build-wasm.js
 ```
 
 This rebuilds `wasm/quake.js` and `wasm/quake.wasm` (needs Emscripten; set `EMSDK`). It fetches quakegeneric at a
-pinned commit and id's three sound files at a pinned commit, applies `engine.patch`, and compiles them with
-`platform.c`. The output is committed, so the demo builds without Emscripten.
+pinned commit, id's three sound files and stb_vorbis at pinned commits, applies `engine.patch`, and compiles them with
+`platform.c`, `cdaudio.c` and `music_ogg.c`. The output is committed, so the demo builds without Emscripten.
 
 ## Lessons from the port
 
@@ -89,11 +107,14 @@ pinned commit and id's three sound files at a pinned commit, applies `engine.pat
   (`typedef enum {false, true} qboolean`). `platform.c` doesn't include it, and uses `clock_gettime` for time.
 - **An old sound mixer fits the audio ring.** id's mixer asks where the sound card is playing, and mixes 0.1 s ahead of
   that. Here, "where it is playing" is the number of frames the AudioWorklet has taken from the ring. Until the page
-  starts audio (on the first click or key press), nothing is taken, so nothing more is mixed.
+  starts audio (on the first click or key press), nothing is taken, so nothing more is mixed, and the music waits too.
+- **Keep slow reads off the game thread.** A music track is read as it plays, and its next part may still be on the
+  network. Decoding on a thread of its own, into a buffer the mixer reads, means a slow read is a short silence in the
+  music, never a stalled frame.
 
 ## Licenses
 
-- LibreQuake's maps, models, textures and sounds are BSD-3-Clause. Its QuakeC game code (`progs.dat`) and `pop.lmp`
+- LibreQuake's maps, models, textures, sounds and music are BSD-3-Clause (its composers are in `CREDITS.txt`). Its QuakeC game code (`progs.dat`) and `pop.lmp`
   are GPL-2.0, with source in the [LibreQuake repository](https://github.com/lavenderdotpet/LibreQuake). The build
   copies the license files next to the data it serves.
 - The engine source is GPL-2.0: id Software's Quake, as cut down by [quakegeneric](https://github.com/erysdren/quakegeneric)
@@ -101,7 +122,9 @@ pinned commit and id's three sound files at a pinned commit, applies `engine.pat
   is therefore GPL-2.0. Its source is:
   - quakegeneric at commit `13052102577c629650cf07a46151a4b6e1b19c3c`;
   - id's sound files from [id-Software/Quake](https://github.com/id-Software/Quake) at commit `bf4ac424ce754894ac8f1dae6a3981954bc9852d`;
-  - `engine.patch` and `platform.c`.
+  - stb_vorbis (Sean Barrett; public domain, or MIT) from [nothings/stb](https://github.com/nothings/stb) at commit
+    `6b5799bae8a1fe3792691ef4b72ae26434c3e799`;
+  - `engine.patch`, `platform.c`, `cdaudio.c` and `music_ogg.c`.
 
   `build-wasm.js` reproduces it.
-- `platform.c`, `engine.js`, `gpu.js`, `main.js` and the build scripts are MIT, like the rest of rangeplay.
+- `platform.c`, `cdaudio.c`, `music_ogg.c`, `engine.js`, `gpu.js`, `main.js` and the build scripts are MIT, like the rest of rangeplay.

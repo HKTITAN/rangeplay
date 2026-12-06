@@ -2,8 +2,8 @@
  *
  * The stock Emscripten port preloads the whole WAD before the first frame. Here the engine's WAD reads go through
  * rp_read instead: each lump is fetched from the CDN (and cached on the device) the first time the engine asks for it.
- * Frames go to the GPU worker through the command ring, sound effects to the page's AudioWorklet through the audio
- * ring, and keys and mouse movement come from the input ring.
+ * Frames go to the GPU worker through the command ring, sound effects and music (music.c) to the page's AudioWorklet
+ * through the audio ring, and keys and mouse movement come from the input ring.
  *
  * This file replaces doomgeneric_*.c, w_file_stdc.c and i_sdlsound.c in the build (see build-wasm.js). It is
  * MIT-licensed like the rest of rangeplay; the program it is linked into is GPL-2.0, like the engine.
@@ -30,6 +30,8 @@
 #include "w_file.h"
 #include "w_wad.h"
 #include "z_zone.h"
+
+#include "music.h"
 
 #define OP_FRAME (RP_OP_USER + 0) /* [u32 width][u32 height] then width * height xrgb8888 pixels */
 #define RING_BYTES (8u << 20)
@@ -190,6 +192,7 @@ static void mix_audio(void) {
       channels[c].pos += channels[c].step;
     }
   }
+  music_render(buf, n);
   for (uint32_t i = 0; i < n * 2; i++) buf[i] = buf[i] > 1 ? 1 : buf[i] < -1 ? -1 : buf[i];
   rp_audio_write(rp_audio, buf, n);
 }
@@ -247,17 +250,25 @@ sound_module_t DG_sound_module = {
   snd_init, snd_shutdown, snd_lump, snd_update, snd_params, snd_start, snd_stop, snd_playing, snd_cache,
 };
 
-/* No music yet: Doom's music is MIDI and needs a synthesizer. */
-static boolean mus_init(void) { return false; }
-static void mus_shutdown(void) {}
-static void mus_volume(int volume) { (void)volume; }
-static void mus_pause(void) {}
-static void mus_resume(void) {}
-static void *mus_register(void *data, int len) { (void)data; (void)len; return NULL; }
-static void mus_unregister(void *handle) { (void)handle; }
-static void mus_play(void *handle, boolean looping) { (void)handle; (void)looping; }
-static void mus_stop(void) {}
-static boolean mus_playing(void) { return false; }
+/* ---- music: MIDI and MUS songs on an emulated OPL3, with the WAD's GENMIDI instruments (music.c) ---- */
+
+static boolean mus_init(void) {
+  int lump = W_CheckNumForName("GENMIDI");
+  if (lump < 0) return false;
+  return music_init(W_CacheLumpNum(lump, PU_STATIC), W_LumpLength(lump), AUDIO_RATE) ? true : false;
+}
+static void mus_shutdown(void) { music_stop(); }
+static void mus_volume(int volume) { music_volume(volume); }
+static void mus_pause(void) { music_pause(1); }
+static void mus_resume(void) { music_pause(0); }
+static void *mus_register(void *data, int len) { return music_load(data, len); }
+static void mus_unregister(void *handle) {
+  if (music_playing()) music_stop();
+  music_free(handle);
+}
+static void mus_play(void *handle, boolean looping) { music_play(handle, looping); }
+static void mus_stop(void) { music_stop(); }
+static boolean mus_playing(void) { return music_playing() ? true : false; }
 static void mus_poll(void) {}
 
 music_module_t DG_music_module = {
