@@ -269,7 +269,8 @@ async function checkOffline({ page, html, get, add }) {
   const lib = /["']([^"']*\/offline\.js)["']/.exec(text);
   const sw = named ? new URL(named[1], page) : lib ? new URL('offline-sw.js', new URL(lib[1], from)) : null;
   if (!sw) {
-    add('ok', 'offline start: the page calls registerOffline()', from);
+    add('note', 'offline start: the page calls registerOffline(), but its service worker was not found to check',
+      from + ' imports offline.js through a name doctor cannot resolve: check that offline-sw.js loads, as JavaScript, with Service-Worker-Allowed covering the page and the runtime');
     return;
   }
   let r;
