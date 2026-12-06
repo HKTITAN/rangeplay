@@ -2,11 +2,15 @@
 // Query options: ?record=1 (record a boot set), ?nostore=1 (no persistent cache), ?2d=1 (no WebGPU), ?nobootset=1,
 // ?timer=1 (keep drawing while the page is hidden)
 import { start } from '../../src/host.js';
+import { registerOffline } from '../../src/offline.js';
 
 const q = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
 const mb = (n) => (n / 1048576).toFixed(1) + ' MB';
 const canvas = $('view');
+
+// Offline start: after one visit that reaches its first frame, this page starts with no network.
+const offline = await registerOffline();
 
 let game;
 try {
@@ -20,6 +24,7 @@ try {
     persist: !q.has('nostore'),
     prefer2d: q.has('2d'),
     pacing: q.has('timer') ? 'timer' : 'raf',
+    onFirstFrame: () => offline.commit({ manifest: './dist/manifest.json' }).catch((e) => console.warn('[offline] ' + e.message)),
     onStats: showStats,
     onMessage: showEngine,
     onLog: (line) => console.log(line),

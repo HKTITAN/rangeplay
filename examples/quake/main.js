@@ -2,6 +2,7 @@
 // the whole game in the background), ?nostore=1, ?nobootset=1, ?2d=1 (no WebGPU), ?timer=1 (keep running while the
 // page is hidden), ?record=1 (record a boot set).
 import { start } from '../../src/host.js';
+import { registerOffline } from '../../src/offline.js';
 
 const q = new URLSearchParams(location.search);
 const map = q.get('map');
@@ -17,6 +18,9 @@ function print(line) {
   consoleEl.append(line + '\n');
   consoleEl.scrollTop = consoleEl.scrollHeight;
 }
+
+// Offline start: after one visit that reaches its first frame, this page starts with no network.
+const offline = await registerOffline();
 
 try {
   const game = await start({
@@ -49,6 +53,7 @@ try {
       }
     },
     onFirstFrame: (ms) => {
+      offline.commit({ manifest: './dist/manifest.json' }).catch((e) => console.warn('[offline] ' + e.message));
       $('first').textContent = (ms / 1000).toFixed(2) + ' s';
       consoleEl.hidden = true;
       canvas.focus();

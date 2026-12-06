@@ -98,6 +98,8 @@ export function createServer({ root, latencyMs = 0, rateKBps = 0, failRate = 0, 
     }
     headers['Content-Type'] = TYPES[extname(file).toLowerCase()] || 'application/octet-stream';
     headers['Cache-Control'] = isObject ? 'public, max-age=31536000, immutable' : 'no-cache';
+    // offline-sw.js sits in src/ but must control the pages and the runtime above it (docs/deploying.md, "Offline start")
+    if (path.endsWith('/offline-sw.js')) headers['Service-Worker-Allowed'] = '/';
     headers['Last-Modified'] = st.mtime.toUTCString();
     const etag = `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
     headers.ETag = etag;
