@@ -84,6 +84,20 @@ handful of objects instead of thousands (some hosts limit the number of files in
 `--order bootset.json` to lay the packs out in the order the engine reads them. See "Packs for small files" in
 [architecture.md](architecture.md) for the trade-off.
 
+## Compressing the data
+
+Pack with `--compress` and the objects are stored as independently deflated 64 KB blocks (manifest format 3, see
+[protocol.md](protocol.md)): the game crosses the network at about half its size, and a range read still fetches only
+the blocks it covers. `--compress-block` changes the block size (a power of two, at least `--block-size`). Blocks that
+do not shrink are stored as they are, and files that do not shrink at all keep plain objects.
+
+Do not let the host compress `data/` on the fly instead (`Content-Encoding: gzip` or `br`): byte ranges then count
+bytes of the compressed response, not of the file, and `rangeplay doctor` reports it as a failure. Objects packed with
+`--compress` are already small; serve them as `application/octet-stream` like any other object.
+
+Format 3 needs a runtime that reads it (rangeplay 0.3 or later). `rangeplay verify` and `mirror` inflate every block
+and check the result against the content hash, so they catch a damaged block as well as a damaged object.
+
 ## Data on another origin
 
 To serve the objects from a CDN domain other than the page's, the CDN must answer CORS: `Access-Control-Allow-Origin`

@@ -117,6 +117,47 @@ On the dev server's simulated network (40 ms latency, 3 MB/s per response), load
 
 The cost: changing one small file re-downloads its pack (up to `--pack-max`), not just the file.
 
+**Compressed blocks (`--compress`).** Game data is mostly compressible: deflate makes LibreQuake 44% of its size,
+tile-world 34% and Freedoom 39%. HTTP compression cannot deliver that here: with `Content-Encoding`, a Range request
+counts bytes of the compressed response, so a read could not ask for "bytes 5,000,000 to 5,004,095 of the file". So
+`rangeplay pack --compress` compresses each object in independent blocks of 64 KB (format 3 in
+[protocol.md](protocol.md)), and the manifest lists every block's stored length. A read becomes a Range request for the
+compressed blocks it covers; the IO worker inflates them as they arrive and stores the content.
+
+- *Codec: raw DEFLATE.* `DecompressionStream('deflate-raw')` is in every browser rangeplay runs in and in Node, so the
+  runtime carries no decoder and no dependency. Brotli and zstd compress better, but no `DecompressionStream` in our
+  targets reads them, so either would mean shipping a decoder. Inflating 64 KB blocks one after another in a worker
+  runs at 99 to 115 MB/s on the three demos (about 0.6 ms a block, Node 26), roughly 30 times the 3 MB/s of the dev
+  server's simulated link, and the work is spread over the reads that need it. `pack` uses zlib's level 6: level 9
+  saves under 0.2% more and packs about three times slower.
+- *Block size: 64 KB.* Smaller blocks waste less on small reads (a read pays for its whole compressed blocks), larger
+  ones compress better and cost fewer inflate calls. Measured on the demos' boot sets, over the dev server's simulated
+  network (40 ms, 3 MB/s per response), with a memory cache:
+
+  | Block size | Whole game (MB): LibreQuake, tile-world, Freedoom | Boot set on the wire (MB) | Boot set as blocking reads, one at a time (s) |
+  | ---------- | ------------------------------------------------- | ------------------------- | --------------------------------------------- |
+  | raw        | 209.5, 144.0, 54.9                                | 8.0, 10.2, 13.2           | 6.7, 6.3, 36.3                                |
+  | 16 KB      | 94.6, 52.4, 22.6                                  | 5.7, 4.9, 5.6             | 6.3, 6.8, 16.1                                |
+  | 32 KB      | 92.9, 50.5, 21.8                                  | 6.0, 4.9, 5.3             | 5.7, 5.5, 11.6                                |
+  | 64 KB      | 91.6, 49.3, 21.3                                  | 6.6, 5.2, 5.1             | 6.0, 4.9, 7.7                                 |
+  | 128 KB     | 90.9, 48.9, 21.0                                  | 7.5, 5.9, 5.3             | 5.5, 4.3, 7.9                                 |
+
+  (LibreQuake's boot set is the one for Play, its first level.) 64 KB is within a few percent of the best on size,
+  and on blocking reads it is among the fastest: a whole compressed block arriving acts as a little read-ahead, which
+  is why Freedoom's thousands of small lump reads drop from 36 s to 8 s. 32 KB fetches less for LibreQuake's scattered
+  reads; `--compress-block 32k` is there for games like it.
+- *Blocks that do not shrink are stored raw* (a stored length of 0), and an object that shrinks nowhere stays a plain
+  object under its content hash, so already-compressed data (audio, video, textures in a compressed format) costs
+  nothing.
+- *The store keeps inflated content.* A read then copies straight from OPFS into engine memory, as before, with no
+  inflate on the hot path: a warm start stays a warm start. The store is keyed by content hash, which compression does
+  not change, so a cache filled from an uncompressed version of the same game is still used, and the store's interface
+  did not change. The cost is disk: the cache holds the game's full size, not its compressed size.
+- *Hashes stay hashes of the content.* `files` and `packs` keep the SHA-256 of what the engine reads, so the cache,
+  `verify` and an uncompressed manifest of the same game agree on what a file is. A compressed object is served under
+  the hash of its stored bytes instead, so a URL still never serves two different byte strings. `verify` and `mirror`
+  check both: the stored bytes against their name, then every block inflated and the result against the content hash.
+
 **Append-only store with a journal.** `data.bin` grows at its end: a fetch reserves room there and streams into it.
 `journal.bin` records which block lives where, and is written only after the data it points to is flushed. Entries
 are 32 bytes, so none straddles a disk page. Each carries a checksum and the store's generation, and the journal is

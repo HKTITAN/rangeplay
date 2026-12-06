@@ -2,6 +2,8 @@
 //
 // Objects are named after the SHA-256 of their bytes, so checking a copy of a game needs no checksum file: every
 // object must exist, have the size the manifest gives, and hash to its own name. Packs are also checked file by file.
+// A compressed object (format 3) is inflated block by block: every block must inflate to its size, and the whole to
+// the content hash of the file or pack it holds, so a block that would not decode is named.
 //
 // verify on a directory reads the objects from disk: run it before you upload a dist, to catch a copy cut short. On a
 // URL it downloads every object and checks it as it arrives, which is what players will get. mirror does the same and
@@ -13,6 +15,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { inflateRawSync } from 'node:zlib';
 import { FileTable, objectPath } from '../src/shared/manifest.js';
 
 const HASH_RE = /^[0-9a-f]{32}$/;
@@ -43,6 +46,41 @@ function packMembers(files) {
     members.get(sid).push([files.path(id), files.base(id), files.size(id), files.hash(id)]);
   }
   return members;
+}
+
+const hashOf = (bytes) => createHash('sha256').update(bytes).digest('hex').slice(0, 32);
+
+// The content of a compressed object, inflated block by block. Throws naming the first block that is wrong.
+function inflateObject(files, sid, body) {
+  const out = Buffer.alloc(files.size(sid));
+  for (let k = 0, n = Math.ceil(files.size(sid) / files.zBlockSize); k < n; k++) {
+    const { start, end, size, raw } = files.zBlock(sid, k);
+    let block;
+    try {
+      block = raw ? body.subarray(start, end) : inflateRawSync(body.subarray(start, end), { maxOutputLength: size });
+    } catch (e) {
+      throw new Error(`compressed block ${k} does not inflate (${e.code || e.message})`);
+    }
+    if (block.length !== size) throw new Error(`compressed block ${k} inflates to ${block.length} bytes, not ${size}`);
+    block.copy(out, k * files.zBlockSize);
+  }
+  return out;
+}
+
+// For an object whose bytes match its name: what is wrong with what it holds (a compressed object's content, a pack's
+// files), or null.
+function checkContent(files, o, body, members) {
+  let content = body;
+  if (o.content) {
+    try {
+      content = inflateObject(files, o.sid, body);
+    } catch (e) {
+      return e.message;
+    }
+    if (hashOf(content) !== o.content) return 'its content does not match ' + o.content;
+  }
+  const bad = checkMembers(content, members);
+  return bad ? 'packed file ' + bad + ' does not match' : null;
 }
 
 function checkMembers(body, members = []) {
@@ -86,7 +124,11 @@ export async function verifyDir({ dist, concurrency = 4, log = () => {} }) {
     const size = await sizeOf(path);
     if (size < 0) report.missing.push(o.hash);
     else if (size !== o.size) report.corrupt.push(`${o.hash}: ${size} bytes, the manifest says ${o.size}`);
-    else if (o.pack >= 0) {
+    else if (o.content) {
+      const body = await readFile(path);
+      const bad = hashOf(body) !== o.hash ? 'its bytes do not match its name' : checkContent(files, o, body, members.get(o.sid));
+      if (bad) report.corrupt.push(`${o.hash} (${files.path(o.sid)}, compressed): ${bad}`);
+    } else if (o.pack >= 0) {
       const body = await readFile(path);
       const bad = createHash('sha256').update(body).digest('hex').slice(0, 32) !== o.hash ? 'its hash' : checkMembers(body, members.get(o.sid));
       if (bad) report.corrupt.push(`${o.hash} (pack ${o.pack}): ${bad} does not match`);
@@ -114,10 +156,12 @@ export async function verifyDir({ dist, concurrency = 4, log = () => {} }) {
 
 // Downloads one object, checking it as it arrives. With dest, keeps it: resumes from dest + '.partial', and renames it
 // into place only once it checks out. Retries transient failures, resuming after the bytes already received.
-async function fetchObject({ url, size, hash, members, dest, fetchImpl, retries = 4 }) {
+// `check(body)`, for objects that must be read whole (packs, compressed objects): what is wrong with them, or null.
+async function fetchObject({ url, size, hash, check, dest, fetchImpl, retries = 4 }) {
   if (dest && (await sizeOf(dest)) === size) {
-    const h = await hashStream(createReadStream(dest));
-    if (h.digest('hex').slice(0, 32) === hash) return { skipped: true, bytes: 0 };
+    const body = check ? await readFile(dest) : null;
+    const good = body ? hashOf(body) === hash && !check(body) : (await hashStream(createReadStream(dest))).digest('hex').slice(0, 32) === hash;
+    if (good) return { skipped: true, bytes: 0 };
     await rm(dest, { force: true });
   }
   const partial = dest ? dest + '.partial' : null;
@@ -134,7 +178,7 @@ async function fetchObject({ url, size, hash, members, dest, fetchImpl, retries 
       have = 0;
     }
     const h = createHash('sha256');
-    const keep = members?.length ? [] : null;   // packs are small: keep the body to check the files in it
+    const keep = check ? [] : null;   // packs and compressed objects: keep the body to check what is in it
     if (have) {
       await hashStream(createReadStream(partial), h);
       if (keep) keep.push(await readFile(partial));
@@ -175,8 +219,11 @@ async function fetchObject({ url, size, hash, members, dest, fetchImpl, retries 
         if (partial) await rm(partial, { force: true });
         throw Object.assign(new Error('bytes do not match the object name'), { fatal: attempt >= 1 });
       }
-      const bad = keep ? checkMembers(Buffer.concat(keep), members) : null;
-      if (bad) throw Object.assign(new Error('packed file ' + bad + ' does not match'), { fatal: true });
+      const bad = keep ? check(Buffer.concat(keep)) : null;
+      if (bad) {
+        if (partial) await rm(partial, { force: true });
+        throw Object.assign(new Error(bad), { fatal: true });
+      }
       if (dest) await rename(partial, dest);
       return { skipped: false, bytes: received };
     } catch (e) {
@@ -200,7 +247,8 @@ export async function verifyUrl({ manifestUrl, out = null, bootset = true, concu
   await each(objects, concurrency, async (o) => {
     try {
       const r = await fetchObject({
-        url: files.url(o.sid), size: o.size, hash: o.hash, members: members.get(o.sid), fetchImpl,
+        url: files.url(o.sid), size: o.size, hash: o.hash, fetchImpl,
+        check: o.content || members.has(o.sid) ? (body) => checkContent(files, o, body, members.get(o.sid)) : null,
         dest: out ? join(out, 'data', ...objectPath(o.hash).split('/')) : null,
       });
       report.bytes += r.bytes;

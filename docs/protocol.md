@@ -214,6 +214,36 @@ file with three fields has an object of its own. Packs hold no padding, and iden
 The engine sees no difference: file ids, sizes and reads are the same as in format 1. `rangeplay pack` writes format 1
 whenever nothing ends up in a pack, so manifests stay readable by older runtimes unless packs are used.
 
+### Format 3: compressed blocks
+
+`rangeplay pack --compress` stores objects as independently compressed blocks. Their manifests say
+`"format": "rangeplay-manifest@3"`, keep `files` and `packs` exactly as in format 2, and add two fields:
+
+```json
+{
+  "format": "rangeplay-manifest@3",
+  "compression": { "codec": "deflate-raw", "blockSize": 65536 },
+  "packs": [],
+  "files": [["id1/pak0.pak", 18689235, "ab12…"], ["id1/autoexec.cfg", 37, "5d0e…"]],
+  "compressed": { "ab12…": ["9c41…", [21873, 0, 30112, …]] }
+}
+```
+
+`compressed` maps the content hash of an object (a file's own, or a pack's) to `[stored hash, lengths]`. The object
+is cut into blocks of `compression.blockSize` bytes of content (the last one shorter), and block `k` is stored at the
+sum of the lengths before it, as its own raw DEFLATE stream (RFC 1951, what `DecompressionStream('deflate-raw')`
+reads). A length of 0 means the block did not shrink and is stored as it is. Every listed length is smaller than its
+block. The stored object is served at `dataPath + stored[0..2] + "/" + stored`, named after the SHA-256 of the stored
+bytes, so a URL never serves two different byte strings: the same content stored raw keeps its content-hash name.
+
+Objects not listed in `compressed` are stored raw, as in formats 1 and 2. Hashes in `files` and `packs` stay hashes of
+the content, so the cache, `verify` and a format 2 manifest of the same game agree on what a file is.
+`compression.blockSize` is a power of two and a multiple of `blockSize`. `deflate-raw` is the only codec.
+
+The engine sees no difference. The IO worker fetches the compressed blocks a read covers, inflates them and stores the
+content, so reads and the cache work in blocks of content as before. `rangeplay pack` writes format 3 only when
+`--compress` shrinks something; otherwise it writes format 1 or 2, byte for byte what it wrote without `--compress`.
+
 ## Boot set
 
 ```json

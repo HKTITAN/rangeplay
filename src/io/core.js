@@ -11,6 +11,7 @@ import {
 import { BOOTSET_FORMAT, mergeRanges, validateBootset } from '../shared/bootset.js';
 import { DroppedError, Lane } from './lane.js';
 import { MemoryStore } from './store-memory.js';
+import { CODEC } from '../shared/manifest.js';
 
 export const DEFAULT_OPTIONS = {
   demandSliceBytes: 256 * 1024,   // a blocking read larger than this is fetched as parallel slices (latency-bound hosts)
@@ -47,7 +48,7 @@ export class IoCore {
     this.runsStarted = 0;
     this.stats = {
       reads: 0, bytesRead: 0, readsWaited: 0, readsCold: 0, waitMs: 0, maxWaitMs: 0, readErrors: 0,
-      fetches: 0, fetchesActive: 0, bytesFetched: 0,
+      fetches: 0, fetchesActive: 0, bytesFetched: 0, blocksInflated: 0, bytesInflated: 0, inflateMs: 0,   // inflateMs: summed over runs, which may overlap
       hints: 0, hintsFetched: 0, hintsDropped: 0,
       boot: { runs: 0, done: 0, bytes: 0, ms: 0, state: 'none' },
       fill: { runs: 0, done: 0, bytes: 0, state: 'none' },
@@ -64,18 +65,22 @@ export class IoCore {
   // Makes sure blocks first..last of store id `id` (a file with an object of its own, or a pack: see manifest.js) are
   // stored. cls: 'demand' (an engine thread waits), 'hint' (announced read), 'low' (read-ahead, speculative hint),
   // 'boot' (boot set). Returns a promise, or null when nothing is missing.
+  // A compressed object (format 3) is fetched in whole compressed blocks, `u` cache blocks each: runs start and end on
+  // their edges, and a compressed block is fetched when any cache block of it that this call needs is missing.
   ensure(id, first, last, cls) {
-    last = Math.min(last, this.files.blocks(id) - 1);
+    const blocks = this.files.blocks(id);
+    last = Math.min(last, blocks - 1);
     if (first > last) return null;
-    const maxRun = Math.max(1, Math.floor(this.opts.maxRunBytes / this.bs));
+    const u = this.files.zUnit(id);
+    const maxRun = Math.max(u, Math.floor(this.opts.maxRunBytes / this.bs / u) * u);
     const waits = new Set();
     let a = -1;
     const flush = (end) => {
-      if (a >= 0) waits.add(this.#startRun(id, a, end, cls));
+      if (a >= 0) waits.add(this.#startRun(id, a, Math.min(blocks - 1, end - (end % u) + u - 1), cls));
       a = -1;
     };
-    for (let b = first; b <= last; b++) {
-      if (this.store.has(id, b)) {
+    for (let b = first - (first % u); b <= last; b += u) {
+      if (this.#stored(id, Math.max(b, first), Math.min(b + u - 1, last))) {
         flush(b - 1);
         continue;
       }
@@ -96,11 +101,34 @@ export class IoCore {
     return waits.size ? Promise.all(waits) : null;
   }
 
+  #stored(id, first, last) {
+    for (let b = first; b <= last; b++) if (!this.store.has(id, b)) return false;
+    return true;
+  }
+
+  // The requests of a run, as [start, end) of the object's bytes as served, and for a compressed object the first
+  // compressed block of each. Demand runs are split into slices of about `slice` bytes of content (whole compressed
+  // blocks), background runs go whole.
+  #parts(id, start, bytes, slice) {
+    if (!this.files.compressed(id)) {
+      const out = [];
+      for (let s = 0; s < bytes; s += slice) out.push({ from: start + s, to: start + Math.min(bytes, s + slice), at: s, k: -1 });
+      return out;
+    }
+    const zbs = this.files.zBlockSize, perSlice = Math.max(1, Math.floor(slice / zbs));
+    const k0 = start / zbs, k1 = Math.ceil((start + bytes) / zbs) - 1, out = [];
+    for (let k = k0; k <= k1; k += perSlice) {
+      const last = Math.min(k1, k + perSlice - 1);
+      out.push({ from: this.files.zBlock(id, k).start, to: this.files.zBlock(id, last).end, at: k * zbs - start, k });
+    }
+    return out;
+  }
+
   #startRun(id, a, b, cls) {
     this.runsStarted++;
     const bs = this.bs, start = a * bs;
     const bytes = Math.min(this.files.size(id), (b + 1) * bs) - start;
-    const url = this.files.url(id);
+    const url = this.files.url(id), objectSize = this.files.objectSize(id);
     const exec = async (promoted) => {
       const priority = cls === 'demand' || promoted ? 'high' : cls === 'hint' ? 'auto' : 'low';
       // An engine thread waits on demand reads: big ones go as parallel slices, since on many hosts a single stream is
@@ -112,19 +140,19 @@ export class IoCore {
       this.stats.fetches++;
       this.stats.fetchesActive++;
       try {
-        const parts = [];
-        for (let s = 0; s < bytes; s += slice) {
-          const n = Math.min(slice, bytes - s);
-          parts.push(this.fetcher.range(url, start + s, start + s + n - 1, {
+        await Promise.all(this.#parts(id, start, bytes, slice).map(({ from, to, at, k }) => {
+          const n = to - from;
+          const inflater = k >= 0 ? new Inflater(this, id, k, (out, kk) => run.write(out, kk * this.files.zBlockSize - start), (e) => abort.abort(e)) : null;
+          return this.fetcher.range(url, from, to - 1, {
             priority,
-            size: this.files.size(id),
+            size: objectSize,
             signal: abort.signal,
-            onChunk: (chunk, pos) => run.write(chunk, s + pos),
+            onChunk: inflater ? (chunk) => inflater.push(chunk) : (chunk, pos) => run.write(chunk, at + pos),
           }).then((got) => {
-            if (got !== n) throw new Error(this.files.path(id) + ': the server has ' + (start + s + got) + ' bytes, the manifest says ' + this.files.size(id));
-          }));
-        }
-        await Promise.all(parts);
+            if (got !== n) throw new Error(this.files.path(id) + ': the server has ' + (from + got) + ' bytes, the manifest says ' + objectSize);
+            return inflater?.done();
+          });
+        }));
         store.endRun(run);
       } catch (e) {
         abort.abort(e);
@@ -480,6 +508,77 @@ export class IoCore {
   close({ keepLock = false } = {}) {
     this.closed = true;
     return this.store.close({ keepLock });
+  }
+}
+
+// Inflates one compressed block (deflate-raw) into exactly `size` bytes, with DecompressionStream: in every target
+// browser and in Node 18+, so the runtime needs no inflate code of its own.
+export async function inflateRaw(bytes, size) {
+  const ds = new DecompressionStream(CODEC);
+  const writer = ds.writable.getWriter();
+  writer.write(bytes).catch(() => {});
+  writer.close().catch(() => {});
+  const reader = ds.readable.getReader(), out = new Uint8Array(size);
+  let at = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (at + value.length > size) {
+      reader.cancel().catch(() => {});
+      throw new Error('inflates to more than ' + size + ' bytes');
+    }
+    out.set(value, at);
+    at += value.length;
+  }
+  if (at !== size) throw new Error('inflates to ' + at + ' bytes, not ' + size);
+  return out;
+}
+
+// Cuts the bytes of a range of compressed blocks, as they arrive, into blocks, and hands each block's content to
+// emit(content, block index): raw blocks at once, deflated ones once inflated. done() waits for the last of them.
+class Inflater {
+  constructor(core, sid, k, emit, fail) {
+    Object.assign(this, { core, sid, k, emit, fail, buf: null, have: 0, block: null, chain: Promise.resolve() });
+  }
+
+  push(chunk) {
+    const files = this.core.files;
+    while (chunk.length) {
+      if (!this.buf) {
+        this.block = files.zBlock(this.sid, this.k);
+        this.buf = new Uint8Array(this.block.end - this.block.start);
+        this.have = 0;
+      }
+      const n = Math.min(chunk.length, this.buf.length - this.have);
+      this.buf.set(chunk.subarray(0, n), this.have);
+      this.have += n;
+      chunk = chunk.subarray(n);
+      if (this.have === this.buf.length) this.#complete(this.buf, this.block, this.k++);
+    }
+  }
+
+  // Blocks inflate one after another: the thread does the work either way, and stats.inflateMs then measures it.
+  #complete(buf, block, k) {
+    this.buf = null;
+    if (block.raw) return this.emit(buf, k);
+    const stats = this.core.stats;
+    let t0 = 0;
+    this.chain = this.chain.then(() => {
+      t0 = now();
+      return inflateRaw(buf, block.size);
+    }).then((out) => {
+      stats.blocksInflated++;
+      stats.bytesInflated += out.length;
+      stats.inflateMs += now() - t0;
+      this.emit(out, k);
+    }, (e) => {
+      throw new Error(this.core.files.path(this.sid) + ': compressed block ' + k + ' is corrupt (' + e.message + ')');
+    });
+    this.chain.catch((e) => this.fail(e));
+  }
+
+  done() {
+    return this.chain;
   }
 }
 

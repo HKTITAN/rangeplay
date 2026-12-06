@@ -237,5 +237,5 @@ test('manifest: pack locations are validated', () => {
   assert.throws(() => new FileTable({ ...base, files: [['a', 61, h, 0, 40]] }), /bad pack location/);
   assert.throws(() => new FileTable({ ...base, files: [['a', 10, h, 1, 0]] }), /bad pack location/);
   assert.throws(() => new FileTable({ format: 'rangeplay-manifest@1', files: [['a', 10, h, 0, 0]] }), /bad pack location/);
-  assert.throws(() => new FileTable({ format: 'rangeplay-manifest@3', files: [] }), /not a rangeplay manifest/);
+  assert.throws(() => new FileTable({ format: 'rangeplay-manifest@4', files: [] }), /not a rangeplay manifest/);
 });
