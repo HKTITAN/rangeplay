@@ -211,10 +211,13 @@ static int report_music(char *details, size_t size) {
   char path[MAX_OSPATH];
   snprintf(path, sizeof path, "%s/music/track%02d.ogg", com_gamedir, cl.cdtrack);
   struct stat st;
-  int exists = cl.cdtrack > 0 && stat(path, &st) == 0;
+  if (cl.cdtrack > 0 && stat(path, &st) != 0) { /* the map has music, and the game should have shipped it */
+    snprintf(details, size, " music: track %d is missing (%s)", cl.cdtrack, path);
+    return 0;
+  }
   if (!music_ogg_playing()) {
-    snprintf(details, size, exists ? " music: track %d did not play" : " music: none (track %d)", cl.cdtrack);
-    return !exists;
+    snprintf(details, size, cl.cdtrack > 0 ? " music: track %d did not play" : " music: none (track %d)", cl.cdtrack);
+    return cl.cdtrack == 0;
   }
   double sum = 0;
   uint32_t got = 0;
@@ -222,13 +225,13 @@ static int report_music(char *details, size_t size) {
     uint32_t n = 4096;
     memset(buf, 0, n * 2 * sizeof(float));
     CDAudio_Mix(buf, n, 44100);
-    int any = 0;
-    for (uint32_t i = 0; i < n * 2; i++) {
-      sum += (double)buf[i] * buf[i];
-      any |= buf[i] != 0;
+    uint32_t frames = 0; /* frames with sound: the mixer leaves the rest silent when the decoder is behind */
+    for (uint32_t i = 0; i < n; i++) {
+      sum += (double)buf[i * 2] * buf[i * 2] + (double)buf[i * 2 + 1] * buf[i * 2 + 1];
+      frames += buf[i * 2] != 0 || buf[i * 2 + 1] != 0;
     }
-    if (any) got += n;
-    else usleep(10000); /* still opening the file, or the decoder is behind */
+    got += frames;
+    if (!frames) usleep(10000); /* still opening the file, or the decoder is behind */
   }
   snprintf(details, size, " music: track %d, %.1f s decoded, rms %.3f", cl.cdtrack, got / 44100.0,
            got ? sqrt(sum / (got * 2.0)) : 0.0);
