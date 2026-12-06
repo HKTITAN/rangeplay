@@ -572,7 +572,7 @@ class Inflater {
       stats.inflateMs += now() - t0;
       this.emit(out, k);
     }, (e) => {
-      throw new Error(this.core.files.path(this.sid) + ': compressed block ' + k + ' is corrupt (' + e.message + ')');
+      throw new Error(this.core.files.path(this.sid) + ': compressed block ' + k + ' is corrupt (' + (e.message || e.code || e.name || e) + ')');
     });
     this.chain.catch((e) => this.fail(e));
   }

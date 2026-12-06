@@ -14,7 +14,7 @@
 import { createHash } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
 import { createReadStream } from 'node:fs';
-import { copyFile, link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
 import { CODEC, MANIFEST_FORMAT, MANIFEST_FORMAT_COMPRESSED, MANIFEST_FORMAT_PACKS, objectPath } from '../src/shared/manifest.js';
 
@@ -67,22 +67,43 @@ async function putObject(out, hash, size, write) {
   return true;
 }
 
-// Deflates body block by block. Returns null when nothing shrinks, else { body, lengths } (length 0: stored raw).
-export function compressBlocks(body, blockSize, level = 6) {
-  const parts = [], lengths = [];
-  let saved = 0;
-  for (let at = 0; at < body.length; at += blockSize) {
-    const raw = body.subarray(at, at + blockSize), z = deflateRawSync(raw, { level });
-    if (z.length < raw.length) {
-      parts.push(z);
-      lengths.push(z.length);
-      saved += raw.length - z.length;
-    } else {
-      parts.push(raw);
-      lengths.push(0);
+// Deflates a file (or a buffer) block by block into `tmp`, one block in memory at a time, so files of any size work.
+// Returns { hash, size, lengths } of what it wrote (length 0: the block is stored raw), or null when nothing shrinks
+// (and then removes tmp).
+async function compressTo(tmp, source, size, blockSize, level) {
+  const input = typeof source === 'string' ? await open(source, 'r') : null;
+  const output = await open(tmp, 'w');
+  const h = createHash('sha256'), lengths = [], buf = Buffer.alloc(input ? Math.min(blockSize, size) : 0);
+  let saved = 0, written = 0;
+  try {
+    for (let at = 0; at < size; at += blockSize) {
+      const n = Math.min(blockSize, size - at);
+      let raw;
+      if (input) {
+        raw = buf.subarray(0, n);
+        for (let got = 0; got < n; ) {
+          const { bytesRead } = await input.read(raw, got, n - got, at + got);
+          if (!bytesRead) throw new Error(source + ' changed while it was packed');
+          got += bytesRead;
+        }
+      } else raw = source.subarray(at, at + n);
+      const z = deflateRawSync(raw, { level }), keep = z.length < n;
+      const out = keep ? z : raw;
+      lengths.push(keep ? z.length : 0);
+      saved += n - out.length;
+      h.update(out);
+      await output.write(out, 0, out.length, written);
+      written += out.length;
     }
+  } finally {
+    await input?.close();
+    await output.close();
   }
-  return saved ? { body: Buffer.concat(parts), lengths } : null;
+  if (!saved) {
+    await rm(tmp, { force: true });
+    return null;
+  }
+  return { hash: h.digest('hex').slice(0, 32), size: written, lengths };
 }
 
 // FNV-1a of a path: stable across runs and machines.
@@ -106,21 +127,27 @@ export async function pack({
   if (!Number.isInteger(blockSize) || blockSize < 512 || (blockSize & (blockSize - 1))) throw new Error('--block-size must be a power of two, at least 512');
   if (!Number.isSafeInteger(packSmall) || packSmall < 0) throw new Error('--pack-small must be a size in bytes');
   if (packSmall && (!Number.isSafeInteger(packMax) || packMax < packSmall)) throw new Error('--pack-max must be at least --pack-small');
-  if (compress && (!Number.isInteger(compressBlock) || compressBlock < blockSize || (compressBlock & (compressBlock - 1)))) {
-    throw new Error('--compress-block must be a power of two, at least --block-size');
+  if (compress && (!Number.isInteger(compressBlock) || compressBlock < blockSize || compressBlock > 16777216 || 2 ** Math.round(Math.log2(compressBlock)) !== compressBlock)) {
+    throw new Error('--compress-block must be a power of two, at least --block-size and at most 16m');
   }
   const compressed = {};   // content hash -> [object hash, block lengths]
   let wire = 0;            // bytes of the objects as served
-  // Stores content under its own hash, or compressed under the hash of the compressed bytes. Returns the bytes written,
-  // or -1 when the object was already there.
-  const store = async (hash, size, read, write) => {
+  // Stores content under its own hash, or compressed under the hash of the compressed bytes. `source` is a path or a
+  // buffer. Returns the bytes written, or -1 when the object was already there.
+  let tmpCount = 0;
+  const store = async (hash, size, source, write) => {
     if (compress && size > 0) {
-      const z = compressBlocks(await read(), compressBlock, compressLevel);
-      if (z) {
-        const zhash = hashBytes(z.body);
-        compressed[hash] = [zhash, z.lengths];
-        wire += z.body.length;
-        return (await putObject(out, zhash, z.body.length, (tmp) => writeFile(tmp, z.body))) ? z.body.length : -1;
+      await mkdir(join(out, 'data'), { recursive: true });
+      const tmp = join(out, 'data', `.compress-${process.pid}-${tmpCount++}`);
+      try {
+        const z = await compressTo(tmp, source, size, compressBlock, compressLevel);
+        if (z) {
+          compressed[hash] = [z.hash, z.lengths];
+          wire += z.size;
+          return (await putObject(out, z.hash, z.size, (dest) => rename(tmp, dest))) ? z.size : -1;
+        }
+      } finally {
+        await rm(tmp, { force: true });
       }
     }
     wire += size;
@@ -175,7 +202,7 @@ export async function pack({
     const body = Buffer.concat(await Promise.all(pk.members.map(([p]) => readFile(join(src, ...p.split('/'))))));
     const hash = hashBytes(body);
     packList.push([hash, body.length]);
-    const n = await store(hash, body.length, () => body, (tmp) => writeFile(tmp, body));
+    const n = await store(hash, body.length, body, (tmp) => writeFile(tmp, body));
     if (n >= 0) {
       stored += n;
       objects++;
@@ -191,7 +218,7 @@ export async function pack({
     const full = join(src, ...p.split('/'));
     // --link saves space, but then editing a source file changes a published, "immutable" object: re-pack after edits.
     const write = (tmp) => (hardlink ? link(full, tmp).catch(() => copyFile(full, tmp)) : copyFile(full, tmp));
-    const n = await store(hash, size, () => readFile(full), write);
+    const n = await store(hash, size, full, write);
     if (n >= 0) {
       stored += n;
       objects++;

@@ -9,6 +9,7 @@ import { pack } from '../tools/pack.js';
 import { verifyDir, verifyUrl } from '../tools/verify.js';
 import { FileTable, objectPath } from '../src/shared/manifest.js';
 import { inflateRaw } from '../src/io/core.js';
+import { IoClient } from '../src/engine.js';
 import { loadFiles, opfsStoreAt, readOnThreads, startCore, startServer } from './helpers.js';
 
 const sha = (b) => createHash('sha256').update(b).digest('hex');
@@ -167,7 +168,7 @@ test('a small read fetches only the compressed blocks it covers', async (t) => {
   c.core.close();
 });
 
-test('packs are compressed too; hints, the boot set and fill work on compressed objects', async (t) => {
+test('packs are compressed too; a hint, the boot set and fill work on compressed objects', async (t) => {
   const contents = { 'big.pak': mixed(400000, 8192, 20) };
   for (let i = 0; i < 60; i++) contents[`scripts/s${i}.qc`] = text(500 + i * 97, 100 + i);
   const d = await dataset(contents, { ...Z, packSmall: 16384, packMax: 65536 });
@@ -178,6 +179,15 @@ test('packs are compressed too; hints, the boot set and fill work on compressed 
   for (let p = 0; p < files.packCount; p++) assert.ok(files.compressed(files.count + p), 'pack ' + p + ' is compressed');
 
   const c = startCore(files);
+  // a hint fetches the compressed blocks ahead of the read, which then does not wait
+  const hintedId = files.id('big.pak');
+  new IoClient(c.buffer, 0).hint(hintedId, 300000, 20000);
+  for (let i = 0; i < 200 && c.core.snapshot().hintsFetched < 1; i++) await new Promise((r) => setTimeout(r, 5));
+  await Promise.all([...c.core.inflight.values()].map((e) => e.promise.catch(() => {})));
+  const hinted = [[hintedId, 300000, 20000]];
+  check(await readOnThreads(c, hinted, 1), hinted, contents, files);
+  assert.equal(c.core.snapshot().hintsFetched, 1);
+  assert.equal(c.core.snapshot().readsWaited, 0, 'the hinted read did not wait');
   await c.core.prefetchBootset({
     format: 'rangeplay-bootset@1',
     files: [['scripts/s3.qc', [[0, 99]]], ['big.pak', [[100000, 150000]]]],
@@ -222,7 +232,7 @@ test('verify: a corrupt compressed block is reported, by its name and by the blo
   await writeFile(join(d.dist, 'manifest.json'), JSON.stringify(m));
   r = await verifyDir({ dist: d.dist });
   assert.equal(r.ok, false);
-  assert.match(r.corrupt.join('\n'), new RegExp(`compressed block ${k} (does not inflate|inflates to)|its content does not match`));
+  assert.match(r.corrupt.join('\n'), new RegExp(`compressed block ${k} (does not inflate|inflates to)`));
 
   // the runtime refuses it too: the read fails instead of handing the engine garbage
   const srv = await startServer(d.dist);
@@ -306,5 +316,7 @@ test('manifest: format 3 entries are validated', () => {
   assert.throws(() => new FileTable({ ...base, compressed: { [h('a')]: ['nothex', [100, 0]] } }), /bad compressed entry/);
   assert.throws(() => new FileTable({ ...base, compression: { codec: 'zstd', blockSize: 8192 }, compressed: {} }), /unknown compression codec/);
   assert.throws(() => new FileTable({ ...base, compression: { codec: 'deflate-raw', blockSize: 2048 }, compressed: {} }), /compression blockSize/);
+  assert.throws(() => new FileTable({ ...base, compression: { codec: 'deflate-raw', blockSize: 3 * 2 ** 31 }, compressed: {} }), /compression blockSize/);
+  assert.throws(() => new FileTable({ ...base, compression: { codec: 'deflate-raw', blockSize: 2 ** 25 }, compressed: {} }), /compression blockSize/);
   assert.throws(() => new FileTable({ ...base }), /compressed must be an object/);
 });

@@ -238,7 +238,7 @@ bytes, so a URL never serves two different byte strings: the same content stored
 
 Objects not listed in `compressed` are stored raw, as in formats 1 and 2. Hashes in `files` and `packs` stay hashes of
 the content, so the cache, `verify` and a format 2 manifest of the same game agree on what a file is.
-`compression.blockSize` is a power of two and a multiple of `blockSize`. `deflate-raw` is the only codec.
+`compression.blockSize` is a power of two, a multiple of `blockSize` and at most 16 MB. `deflate-raw` is the only codec.
 
 The engine sees no difference. The IO worker fetches the compressed blocks a read covers, inflates them and stores the
 content, so reads and the cache work in blocks of content as before. `rangeplay pack` writes format 3 only when

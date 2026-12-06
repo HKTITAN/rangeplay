@@ -104,8 +104,9 @@ export class FileTable {
     const { compression, compressed } = json;
     const zbs = compression?.blockSize;
     if (compression?.codec !== CODEC) throw new Error('unknown compression codec ' + JSON.stringify(compression?.codec));
-    if (!Number.isInteger(zbs) || zbs < this.blockSize || zbs % this.blockSize || (zbs & (zbs - 1))) {
-      throw new Error('compression blockSize must be a power of two and a multiple of blockSize');
+    // at most 16 MB: the IO worker holds a compressed block in memory while it arrives
+    if (!Number.isInteger(zbs) || zbs < this.blockSize || zbs > 16777216 || 2 ** Math.round(Math.log2(zbs)) !== zbs) {
+      throw new Error('compression blockSize must be a power of two, a multiple of blockSize and at most 16 MB');
     }
     if (!compressed || typeof compressed !== 'object') throw new Error('manifest compressed must be an object');
     this.zBlockSize = zbs;
