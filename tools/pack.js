@@ -138,7 +138,7 @@ export async function pack({
   const store = async (hash, size, source, write) => {
     if (compress && size > 0) {
       await mkdir(join(out, 'data'), { recursive: true });
-      // unique per call: two packs into one folder at once must not share a temp file
+      // unique per call: two packs into one folder at once must not write into the same compression temp file
       const tmp = join(out, 'data', `.compress-${process.pid}-${randomBytes(8).toString('hex')}`);
       try {
         const z = await compressTo(tmp, source, size, compressBlock, compressLevel);
