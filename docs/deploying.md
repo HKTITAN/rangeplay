@@ -135,11 +135,11 @@ const game = await start({
 
 The worker is `src/offline-sw.js`. What it does:
 
-- **One run, one source.** The page's navigation decides. If the network answers it, the whole run uses the network
-  and never falls back to stored files, so a deploy is picked up at once and a run on a flaky network fails as it would
-  without the worker, instead of running a stored engine against a downloaded manifest. If the network fails (or says
-  nothing for 6 s while there is a snapshot), the whole run is served from the snapshot, even if the network comes back
-  half way.
+- **One run, one source.** A page's navigation decides for that page and the workers it starts. If the network
+  answers it, the whole run uses the network and never falls back to stored files, so a deploy is picked up at once
+  and a run on a flaky network fails as it would without the worker, instead of running a stored engine against a
+  downloaded manifest. If the network fails (or says nothing for 6 s while the snapshot holds the page), the whole run
+  is served from the snapshot, even if the network comes back half way. Each tab decides for itself.
 - **`commit()` takes a snapshot of one deploy.** Call it once the game has drawn its first frame. The worker downloads
   every file of the new snapshot again, at once: what this run loaded, plus what the previous snapshot held (other games
   on the site, which share the runtime). Only if every download succeeds does it switch to the new snapshot, in one
