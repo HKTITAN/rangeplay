@@ -14,11 +14,13 @@ import { verifyDir, verifyUrl } from './verify.js';
 const HELP = `rangeplay: play-as-you-download for the web
 
   rangeplay pack <dir> --out <dist> [--name <name>] [--block-size 4096] [--data-url <url>] [--link]
-                 [--pack-small <size>] [--pack-max 4m] [--order <bootset.json>]
+                 [--pack-small <size>] [--pack-max 4m] [--order <bootset.json>] [--compress] [--compress-block 64k]
       Hash every file of <dir> into content-addressed objects under <dist>/data/ and write <dist>/manifest.json.
       --data-url: where players fetch the objects, if not next to the manifest (e.g. https://cdn.example.com/game/data/).
       --pack-small: store files under this size (e.g. 64k) back to back in packs of at most --pack-max, so that one
       request fetches many of them. --order: lay packs out in a boot set's order of first touch.
+      --compress: store objects as independently deflated blocks of --compress-block bytes (manifest format 3), so
+      fewer bytes cross the network and a range read still fetches only the blocks it covers.
 
   rangeplay serve [root] [--port 8080] [--host 127.0.0.1] [--latency <ms>] [--rate <KB/s per response>]
                   [--fail-rate <0..1>] [--cross-origin] [--quiet]
@@ -34,7 +36,8 @@ const HELP = `rangeplay: play-as-you-download for the web
       Summarise a manifest: files, objects, packs, the biggest files.
 
   rangeplay verify <dist | manifest URL>
-      Check that every object exists, has the right size and hashes to its name (packs: every file in them). A URL
+      Check that every object exists, has the right size and hashes to its name (packs: every file in them;
+      compressed objects: every block inflates to the right size and the result to its content hash). A URL
       downloads the whole game, as players would.
 
   rangeplay mirror <manifest URL> --out <dir> [--no-bootset]
@@ -63,6 +66,7 @@ async function main(argv) {
       const { values, positionals } = parseArgs({ args: rest, allowPositionals: true, options: {
         out: { type: 'string', short: 'o' }, name: { type: 'string' }, 'block-size': { type: 'string' }, link: { type: 'boolean' },
         'data-url': { type: 'string' }, 'pack-small': { type: 'string' }, 'pack-max': { type: 'string' }, order: { type: 'string' },
+        compress: { type: 'boolean' }, 'compress-block': { type: 'string' },
       } });
       if (!positionals[0] || !values.out) throw new Error('usage: rangeplay pack <dir> --out <dist>');
       await pack({
@@ -71,6 +75,8 @@ async function main(argv) {
         packSmall: values['pack-small'] ? parseSize(values['pack-small'], '--pack-small') : 0,
         ...(values['pack-max'] && { packMax: parseSize(values['pack-max'], '--pack-max') }),
         order: values.order ? JSON.parse(await readFile(values.order, 'utf8')) : null,
+        compress: !!values.compress || !!values['compress-block'],
+        ...(values['compress-block'] && { compressBlock: parseSize(values['compress-block'], '--compress-block') }),
       });
       return;
     }

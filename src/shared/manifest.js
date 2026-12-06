@@ -18,12 +18,25 @@
 // A file entry with five fields lives in a pack; one with three has an object of its own. `rangeplay pack` writes
 // format 1 whenever nothing is packed, so older runtimes keep reading those manifests.
 //
+// Format 3 adds compression: an object may be stored as independently compressed blocks, so a range read fetches only
+// the blocks it covers and the IO worker inflates them.
+//   "compression": { "codec": "deflate-raw", "blockSize": 65536 },
+//   "compressed": { "<content hash>": ["<hash of the stored object>", [<stored length of block 0>, ...]], ... }
+// Block k holds bytes k * compression.blockSize onwards of the content, and is stored at the sum of the lengths before
+// it. A length of 0 means the block is stored raw (it did not shrink). Hashes in `files` and `packs` stay hashes of the
+// content; an object listed in `compressed` is served under the hash of its stored bytes instead, so a URL never
+// serves two different byte strings. Objects not listed are stored raw, as in formats 1 and 2. `rangeplay pack` writes
+// format 3 only when --compress shrinks something.
+//
 // Inside the runtime, the engine's file ids index `files`. The IO worker and the block stores work on *store ids*:
 // a file that has its own object keeps its id; pack i is store id `count + i`. A packed file has no store id of its
 // own: locate it with sid() and base().
 
 export const MANIFEST_FORMAT = 'rangeplay-manifest@1';
 export const MANIFEST_FORMAT_PACKS = 'rangeplay-manifest@2';
+export const MANIFEST_FORMAT_COMPRESSED = 'rangeplay-manifest@3';
+export const CODEC = 'deflate-raw';
+const FORMATS = [MANIFEST_FORMAT, MANIFEST_FORMAT_PACKS, MANIFEST_FORMAT_COMPRESSED];
 const HASH_RE = /^[0-9a-f]{32}$/;
 
 export function objectPath(hash) {
@@ -33,11 +46,11 @@ export function objectPath(hash) {
 export class FileTable {
   constructor(json, manifestUrl) {
     const format = json?.format;
-    if (format !== MANIFEST_FORMAT && format !== MANIFEST_FORMAT_PACKS) throw new Error('not a rangeplay manifest (format ' + JSON.stringify(format) + ')');
+    if (!FORMATS.includes(format)) throw new Error('not a rangeplay manifest (format ' + JSON.stringify(format) + ')');
     const bs = json.blockSize ?? 4096;
     if (!Number.isInteger(bs) || bs < 512 || (bs & (bs - 1))) throw new Error('blockSize must be a power of two, at least 512');
     if (!Array.isArray(json.files)) throw new Error('manifest has no file list');
-    const packs = format === MANIFEST_FORMAT_PACKS ? json.packs ?? [] : [];
+    const packs = format !== MANIFEST_FORMAT ? json.packs ?? [] : [];
     if (!Array.isArray(packs)) throw new Error('manifest packs must be a list');
     this.json = json;
     this.name = String(json.name || 'default');
@@ -77,7 +90,44 @@ export class FileTable {
       this.hashes[id] = hash;
       this.index.set(path, id);
     });
+    this.#compression(format === MANIFEST_FORMAT_COMPRESSED ? json : null);
     this.dataBase = manifestUrl ? new URL(json.dataPath ?? 'data/', manifestUrl).href : (json.dataPath ?? 'data/');
+  }
+
+  // Per store id: the stored object's hash and size, and for a compressed one where each block starts in it.
+  #compression(json) {
+    this.objHashes = this.hashes.slice();
+    this.objSizes = this.sizes.slice();
+    this.zStarts = new Array(this.objects).fill(null);   // Float64Array of block starts, plus the end, or null
+    this.zBlockSize = 0;
+    if (!json) return;
+    const { compression, compressed } = json;
+    const zbs = compression?.blockSize;
+    if (compression?.codec !== CODEC) throw new Error('unknown compression codec ' + JSON.stringify(compression?.codec));
+    if (!Number.isInteger(zbs) || zbs < this.blockSize || zbs % this.blockSize || (zbs & (zbs - 1))) {
+      throw new Error('compression blockSize must be a power of two and a multiple of blockSize');
+    }
+    if (!compressed || typeof compressed !== 'object') throw new Error('manifest compressed must be an object');
+    this.zBlockSize = zbs;
+    for (let sid = 0; sid < this.objects; sid++) {
+      if (this.packed(sid)) continue;
+      const entry = Object.hasOwn(compressed, this.hashes[sid]) ? compressed[this.hashes[sid]] : null;
+      if (!entry) continue;
+      const [hash, lengths] = Array.isArray(entry) ? entry : [];
+      const n = Math.ceil(this.sizes[sid] / zbs);
+      if (!HASH_RE.test(hash) || !Array.isArray(lengths) || lengths.length !== n) {
+        throw new Error('bad compressed entry for ' + this.hashes[sid]);
+      }
+      const starts = new Float64Array(n + 1);
+      for (let k = 0; k < n; k++) {
+        const len = lengths[k], raw = Math.min(zbs, this.sizes[sid] - k * zbs);
+        if (!Number.isSafeInteger(len) || len < 0 || len >= raw) throw new Error('bad block length ' + len + ' in compressed entry for ' + this.hashes[sid]);
+        starts[k + 1] = starts[k] + (len || raw);
+      }
+      this.zStarts[sid] = starts;
+      this.objHashes[sid] = hash;
+      this.objSizes[sid] = starts[n];
+    }
   }
 
   id(path) {
@@ -123,7 +173,31 @@ export class FileTable {
 
   // The object holding the store id's bytes. A packed file has none of its own (its bytes are at url(sid(id))).
   url(sid) {
-    return this.packed(sid) ? null : this.dataBase + objectPath(this.hashes[sid]);
+    return this.packed(sid) ? null : this.dataBase + objectPath(this.objHashes[sid]);
+  }
+
+  // ---- compression (format 3). For an object stored raw: compressed() is false and zUnit() is 1. ----
+
+  compressed(sid) {
+    return this.zStarts[sid] !== null;
+  }
+
+  // The size of the object as served (compressed or not).
+  objectSize(sid) {
+    return this.objSizes[sid];
+  }
+
+  // Cache blocks per compressed block: the store id's blocks are fetched in aligned groups of this many.
+  zUnit(sid) {
+    return this.compressed(sid) ? this.zBlockSize / this.blockSize : 1;
+  }
+
+  // Compressed block k: where it is stored in the object ([start, end) of the served bytes), how many bytes it inflates
+  // to, and whether it is stored raw.
+  zBlock(sid, k) {
+    const s = this.zStarts[sid], start = s[k], end = s[k + 1];
+    const size = Math.min(this.zBlockSize, this.sizes[sid] - k * this.zBlockSize);
+    return { start, end, size, raw: end - start === size };
   }
 
   blocks(sid) {
@@ -148,18 +222,21 @@ export class FileTable {
     return n;
   }
 
-  // The objects a host serves for this manifest, each once: { hash, size, sid, pack (index or -1) }.
+  // The objects a host serves for this manifest, each once: { hash, size, sid, pack (index or -1) }, plus, for a
+  // compressed object, `content` and `contentSize`: the hash and size of what it inflates to.
   objectList() {
     const seen = new Set(), out = [];
     for (let sid = 0; sid < this.objects; sid++) {
-      if (this.packed(sid) || seen.has(this.hashes[sid])) continue;
-      seen.add(this.hashes[sid]);
-      out.push({ hash: this.hashes[sid], size: this.sizes[sid], sid, pack: sid < this.count ? -1 : sid - this.count });
+      if (this.packed(sid) || seen.has(this.objHashes[sid])) continue;
+      seen.add(this.objHashes[sid]);
+      const o = { hash: this.objHashes[sid], size: this.objSizes[sid], sid, pack: sid < this.count ? -1 : sid - this.count };
+      if (this.compressed(sid)) Object.assign(o, { content: this.hashes[sid], contentSize: this.sizes[sid] });
+      out.push(o);
     }
     return out;
   }
 
-  // What downloading the whole game costs: the size of every object once.
+  // What downloading the whole game costs: the size of every object once, as served.
   downloadBytes() {
     let n = 0;
     for (const o of this.objectList()) n += o.size;

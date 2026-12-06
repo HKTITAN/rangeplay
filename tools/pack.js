@@ -6,12 +6,17 @@
 // of thousands: reads of neighbouring files merge into one Range request, and the host stores far fewer objects. Pass
 // a boot set as `order` and packs follow the order in which the engine first touches the files, so start-up reads sit
 // next to each other.
+//
+// With compress, every object (a file's own, or a pack) is stored as independently deflated blocks of compressBlock
+// bytes (format 3 in docs/protocol.md), so a range read fetches only the blocks it covers. A block that does not shrink
+// is stored raw, and an object that does not shrink at all stays raw under its content hash, as before.
 
 import { createHash } from 'node:crypto';
+import { deflateRawSync } from 'node:zlib';
 import { createReadStream } from 'node:fs';
 import { copyFile, link, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
-import { MANIFEST_FORMAT, MANIFEST_FORMAT_PACKS, objectPath } from '../src/shared/manifest.js';
+import { CODEC, MANIFEST_FORMAT, MANIFEST_FORMAT_COMPRESSED, MANIFEST_FORMAT_PACKS, objectPath } from '../src/shared/manifest.js';
 
 async function walk(dir, root = dir, out = []) {
   const entries = await readdir(dir, { withFileTypes: true });
@@ -62,6 +67,24 @@ async function putObject(out, hash, size, write) {
   return true;
 }
 
+// Deflates body block by block. Returns null when nothing shrinks, else { body, lengths } (length 0: stored raw).
+export function compressBlocks(body, blockSize, level = 6) {
+  const parts = [], lengths = [];
+  let saved = 0;
+  for (let at = 0; at < body.length; at += blockSize) {
+    const raw = body.subarray(at, at + blockSize), z = deflateRawSync(raw, { level });
+    if (z.length < raw.length) {
+      parts.push(z);
+      lengths.push(z.length);
+      saved += raw.length - z.length;
+    } else {
+      parts.push(raw);
+      lengths.push(0);
+    }
+  }
+  return saved ? { body: Buffer.concat(parts), lengths } : null;
+}
+
 // FNV-1a of a path: stable across runs and machines.
 function pathHash(path) {
   let h = 0x811c9dc5;
@@ -78,11 +101,31 @@ function touchOrder(order) {
 
 export async function pack({
   src, out, name, blockSize = 4096, dataPath = 'data/', hardlink = false, packSmall = 0, packMax = 4 * 1048576, order = null,
-  log = () => {},
+  compress = false, compressBlock = 65536, compressLevel = 6, log = () => {},
 }) {
   if (!Number.isInteger(blockSize) || blockSize < 512 || (blockSize & (blockSize - 1))) throw new Error('--block-size must be a power of two, at least 512');
   if (!Number.isSafeInteger(packSmall) || packSmall < 0) throw new Error('--pack-small must be a size in bytes');
   if (packSmall && (!Number.isSafeInteger(packMax) || packMax < packSmall)) throw new Error('--pack-max must be at least --pack-small');
+  if (compress && (!Number.isInteger(compressBlock) || compressBlock < blockSize || (compressBlock & (compressBlock - 1)))) {
+    throw new Error('--compress-block must be a power of two, at least --block-size');
+  }
+  const compressed = {};   // content hash -> [object hash, block lengths]
+  let wire = 0;            // bytes of the objects as served
+  // Stores content under its own hash, or compressed under the hash of the compressed bytes. Returns the bytes written,
+  // or -1 when the object was already there.
+  const store = async (hash, size, read, write) => {
+    if (compress && size > 0) {
+      const z = compressBlocks(await read(), compressBlock, compressLevel);
+      if (z) {
+        const zhash = hashBytes(z.body);
+        compressed[hash] = [zhash, z.lengths];
+        wire += z.body.length;
+        return (await putObject(out, zhash, z.body.length, (tmp) => writeFile(tmp, z.body))) ? z.body.length : -1;
+      }
+    }
+    wire += size;
+    return (await putObject(out, hash, size, write)) ? size : -1;
+  };
   const paths = await walk(src);
   const files = [];
   let bytes = 0;
@@ -132,8 +175,9 @@ export async function pack({
     const body = Buffer.concat(await Promise.all(pk.members.map(([p]) => readFile(join(src, ...p.split('/'))))));
     const hash = hashBytes(body);
     packList.push([hash, body.length]);
-    if (await putObject(out, hash, body.length, (tmp) => writeFile(tmp, body))) {
-      stored += body.length;
+    const n = await store(hash, body.length, () => body, (tmp) => writeFile(tmp, body));
+    if (n >= 0) {
+      stored += n;
       objects++;
     }
   }
@@ -147,23 +191,33 @@ export async function pack({
     const full = join(src, ...p.split('/'));
     // --link saves space, but then editing a source file changes a published, "immutable" object: re-pack after edits.
     const write = (tmp) => (hardlink ? link(full, tmp).catch(() => copyFile(full, tmp)) : copyFile(full, tmp));
-    if (await putObject(out, hash, size, write)) {
-      stored += size;
+    const n = await store(hash, size, () => readFile(full), write);
+    if (n >= 0) {
+      stored += n;
       objects++;
     }
   }
 
-  const version = createHash('sha256').update(JSON.stringify(packList.length ? [blockSize, files, packList] : [blockSize, files])).digest('hex').slice(0, 16);
+  const zipped = Object.keys(compressed).length > 0;
+  const compression = { codec: CODEC, blockSize: compressBlock };
+  const versioned = zipped ? [blockSize, files, packList, compression, compressed] : packList.length ? [blockSize, files, packList] : [blockSize, files];
+  const version = createHash('sha256').update(JSON.stringify(versioned)).digest('hex').slice(0, 16);
   // dataPath: where clients fetch the objects from (relative to the manifest, or an absolute CDN URL)
-  const manifest = packList.length
-    ? { format: MANIFEST_FORMAT_PACKS, name: name || 'default', version, blockSize, dataPath, packs: packList, files }
-    : { format: MANIFEST_FORMAT, name: name || 'default', version, blockSize, dataPath, files };
+  const manifest = zipped
+    ? { format: MANIFEST_FORMAT_COMPRESSED, name: name || 'default', version, blockSize, dataPath, compression, packs: packList, files, compressed }
+    : packList.length
+      ? { format: MANIFEST_FORMAT_PACKS, name: name || 'default', version, blockSize, dataPath, packs: packList, files }
+      : { format: MANIFEST_FORMAT, name: name || 'default', version, blockSize, dataPath, files };
   await mkdir(out, { recursive: true });
   await writeFile(join(out, 'manifest.json'), JSON.stringify(manifest));
   const packed = files.filter((f) => f.length > 3).length;
   const total = seen.size + packList.length;
   log(`packed ${files.length} files (${(bytes / 1048576).toFixed(1)} MB) into ${total} objects` +
     (packList.length ? ` (${packed} small files in ${packList.length} packs)` : '') +
+    (zipped ? `; ${(wire / 1048576).toFixed(1)} MB compressed (${Object.keys(compressed).length} objects)` : '') +
     `; wrote ${objects} new (${(stored / 1048576).toFixed(1)} MB). version ${version}`);
-  return { manifest, files: files.length, bytes, uniqueObjects: total, packs: packList.length, packedFiles: packed, newObjects: objects, newBytes: stored };
+  return {
+    manifest, files: files.length, bytes, uniqueObjects: total, packs: packList.length, packedFiles: packed, newObjects: objects, newBytes: stored,
+    servedBytes: wire,
+  };
 }
