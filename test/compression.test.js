@@ -320,3 +320,41 @@ test('manifest: format 3 entries are validated', () => {
   assert.throws(() => new FileTable({ ...base, compression: { codec: 'deflate-raw', blockSize: 2 ** 25 }, compressed: {} }), /compression blockSize/);
   assert.throws(() => new FileTable({ ...base }), /compressed must be an object/);
 });
+
+test('pack --compress: two packs into one folder at once both write objects that match their names', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'rangeplay-z-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const out = join(dir, 'dist');
+  for (const [name, seed] of [['a', 30], ['b', 40]]) {
+    for (let i = 0; i < 4; i++) {
+      await mkdir(join(dir, name), { recursive: true });
+      await writeFile(join(dir, name, `f${i}.dat`), mixed(50000 + i * 977, 8192, seed + i));
+    }
+  }
+  const [a, b] = await Promise.all(['a', 'b'].map((n) => pack({ src: join(dir, n), out, name: n, ...Z })));
+  for (const r of [a, b]) {
+    await writeFile(join(out, 'manifest.json'), JSON.stringify(r.manifest));
+    const v = await verifyDir({ dist: out });
+    assert.equal(v.ok, true, JSON.stringify(v.corrupt));
+  }
+});
+
+test('verify refuses a compressed block with bytes after the end of its stream, as players\' browsers do', async (t) => {
+  const d = await dataset({ 'progs.dat': text(30000, 50) }, Z);
+  t.after(d.cleanup);
+  const m = JSON.parse(await readFile(join(d.dist, 'manifest.json'), 'utf8'));
+  const files = new FileTable(m), id = files.id('progs.dat'), [zhash, lengths] = m.compressed[files.hash(id)];
+  const body = await readFile(join(d.dist, 'data', ...objectPath(zhash).split('/')));
+  // block 1 gets 3 junk bytes: still inflates in zlib, refused by DecompressionStream
+  const b1 = files.zBlock(id, 1);
+  const junk = Buffer.concat([body.subarray(0, b1.end), Buffer.from([1, 2, 3]), body.subarray(b1.end)]);
+  await assert.rejects(inflateRaw(junk.subarray(b1.start, b1.end + 3), b1.size));
+  const rehash = sha(junk).slice(0, 32);
+  m.compressed[files.hash(id)] = [rehash, lengths.map((n, k) => (k === 1 ? n + 3 : n))];
+  await mkdir(join(d.dist, 'data', rehash.slice(0, 2)), { recursive: true });
+  await writeFile(join(d.dist, 'data', ...objectPath(rehash).split('/')), junk);
+  await writeFile(join(d.dist, 'manifest.json'), JSON.stringify(m));
+  const r = await verifyDir({ dist: d.dist });
+  assert.equal(r.ok, false);
+  assert.match(r.corrupt.join('\n'), /compressed block 1 has 3 bytes after the end of its stream/);
+});

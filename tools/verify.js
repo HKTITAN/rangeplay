@@ -78,7 +78,16 @@ function contentCheck(files, o, members = []) {
         const stored = Buffer.concat(parts);
         let content;
         try {
-          content = block.raw ? stored : inflateRawSync(stored, { maxOutputLength: block.size });
+          if (block.raw) content = stored;
+          else {
+            // DecompressionStream, which players use, refuses bytes after the end of the stream: so does verify
+            const r = inflateRawSync(stored, { maxOutputLength: block.size, info: true });
+            content = r.buffer;
+            if (r.engine.bytesWritten !== stored.length) {
+              error = `compressed block ${k} has ${stored.length - r.engine.bytesWritten} bytes after the end of its stream`;
+              break;
+            }
+          }
         } catch (e) {
           error = `compressed block ${k} does not inflate (${e.code || e.message})`;
           break;
@@ -201,7 +210,7 @@ async function fetchObject({ url, size, hash, check = () => null, dest, fetchImp
     try {
       if (have < size) {
         const res = await fetchImpl(url, { headers: { Range: `bytes=${have}-${size - 1}` } });
-        if (res.status === 404) throw Object.assign(new Error('HTTP 404 (missing)'), { fatal: true });
+        if (res.status === 404) throw Object.assign(new Error('HTTP 404 (missing)'), { fatal: true, missing: true });
         if (res.status !== 206 && res.status !== 200) throw new Error('HTTP ' + res.status);
         if (/^text\/html\b/i.test(res.headers.get('content-type') || '')) throw Object.assign(new Error('answered with an HTML page'), { fatal: true });
         let skip = 0;
@@ -268,7 +277,7 @@ export async function verifyUrl({ manifestUrl, out = null, bootset = true, concu
       report.bytes += r.bytes;
       if (r.skipped) report.skipped++;
     } catch (e) {
-      (/404/.test(e.message) ? report.missing : report.corrupt).push(`${o.hash} (${files.path(o.sid)}): ${e.message}`);
+      (e.missing ? report.missing : report.corrupt).push(`${o.hash} (${files.path(o.sid)}): ${e.message}`);
     }
     tick(o.size);
   });
