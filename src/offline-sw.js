@@ -156,9 +156,11 @@ async function respond(request, waitUntil = () => {}, { clientId = '', resulting
     } catch (err) {
       if (!stored) throw err;
       await setMode(resultingClientId, true);
+      served.set(request.url, true);
       return isolate(stored);
     }
     await setMode(resultingClientId, false);
+    served.set(request.url, false);
     if (cacheable(res)) waitUntil(stage(request.url).catch(() => {}));
     return res;
   }
