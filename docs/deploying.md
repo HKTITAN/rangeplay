@@ -95,7 +95,7 @@ Do not let the host compress `data/` on the fly instead (`Content-Encoding: gzip
 bytes of the compressed response, not of the file, and `rangeplay doctor` reports it as a failure. Objects packed with
 `--compress` are already small; serve them as `application/octet-stream` like any other object.
 
-Format 3 needs a runtime that reads it (rangeplay 0.3 or later). `rangeplay verify` and `mirror` inflate every block
+Format 3 needs a runtime that reads it: older runtimes refuse the manifest rather than misread it. `rangeplay verify` and `mirror` inflate every block
 and check the result against the content hash, so they catch a damaged block as well as a damaged object.
 
 ## Data on another origin
