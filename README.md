@@ -183,9 +183,10 @@ small files loaded in 0.5 s instead of 2.2 s, and the host stored 20 objects ins
 when a manifest would gain from it.
 
 Add `--compress` to store objects as 64 KB deflate blocks that a range read can still reach one at a time: the IO
-worker fetches only the blocks a read covers and inflates them with the browser's own `DecompressionStream`. LibreQuake
-goes from 210 MB to 92 MB on the wire, Freedoom from 55 MB to 21 MB. Without the flag, `pack` writes exactly what 0.2
-wrote ([deploying.md](docs/deploying.md#compressing-the-data)).
+worker fetches only the blocks a read covers and inflates them with the browser's own `DecompressionStream`. Packed
+with `--compress`, tile-world's 144 MB would cross the network as 49 MB, and LibreQuake's 210 MB of pak files as
+92 MB (its music tracks are already Ogg and do not shrink). The live demos are not packed this way yet. Without the
+flag, `pack` writes exactly what 0.2 wrote ([deploying.md](docs/deploying.md#compressing-the-data)).
 
 **2. Start it from the page.**
 
@@ -304,14 +305,16 @@ This is version 0.3, and experimental. What is tested:
 - The C header natively (6 threads, 18,000 reads; 200,000 ring records) with `-Wall -Wextra -Werror`.
 - Real engines through the C header: the Doom and Quake engines built with Emscripten in CI, and played in Chromium,
   with music: an OPL synth for Freedoom's MIDI, and LibreQuake's Ogg Vorbis tracks on the engine's CD-track commands.
-  In CI, a headless build of the same Quake engine loads all 54 LibreQuake maps, decodes their music and plays the
-  three demos.
+  In CI, a headless build of the same Quake engine loads all 54 LibreQuake maps, decodes the music of every map that
+  has some (39 of them), and plays the three demos.
 
 Not done yet:
 
 - Store compaction on real browser storage. It is tested on Node files and on in-memory handles that model
   durability, not on OPFS in a browser.
 - Firefox and Safari, for offline start and music as for everything else.
+- Offline start for LibreQuake: its page is wired the same way as Freedoom's, but was not run offline. Freedoom's
+  music after the last synth fixes was checked natively, not listened to again in a browser.
 - The demos ship uncompressed; `--compress` is not on in their builds yet.
 - Range requests still wake the offline service worker before it passes them on; skipping it for them needs static
   routing.
