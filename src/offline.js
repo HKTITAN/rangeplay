@@ -3,11 +3,12 @@
 //
 //   import { registerOffline } from 'rangeplay/offline';
 //   const offline = await registerOffline();             // before start(), so the workers it starts are covered
-//   const game = await start({ ..., onFirstFrame: () => offline.commit({ manifest: './dist/manifest.json' }) });
+//   const game = await start({ ..., onFirstFrame: () => offline.commit({ manifest: './dist/manifest.json' }).catch(console.warn) });
 //
-// commit() makes the files this run loaded the ones an offline start uses; call it once the game has drawn its first
-// frame, so a run that failed half way never replaces a set that works. See offline-sw.js for how versions are kept
-// together, and docs/deploying.md ("Offline start") for the one header the worker needs.
+// commit() downloads the files this run loaded (and those already kept) again and makes them the set an offline start
+// uses; call it once the game has drawn its first frame, so a run that failed half way never replaces a set that
+// works. See offline-sw.js for how versions are kept together, and docs/deploying.md ("Offline start") for the one
+// header the worker needs.
 //
 // Options: serviceWorker (URL of offline-sw.js; default: next to this module), scope (default: the deepest folder that
 // holds both the page and the runtime), version (bump it to start every snapshot afresh), timeoutMs (how long to wait
@@ -43,8 +44,9 @@ export async function registerOffline(opts = {}) {
   } catch (e) {
     return off('registration failed: ' + e.message);
   }
-  // Wait until the worker controls this page: workers started after that are covered too.
-  const controlled = sw.controller ? true : await new Promise((resolve) => {
+  // Wait until the worker controls this page: workers started after that are covered too. An active worker that does
+  // not control the page (a hard reload bypasses it) will not take it over: start without waiting.
+  const controlled = sw.controller ? true : registration.active ? false : await new Promise((resolve) => {
     const timer = setTimeout(() => resolve(false), opts.timeoutMs ?? 4000);
     sw.addEventListener('controllerchange', () => {
       clearTimeout(timer);
@@ -65,7 +67,8 @@ export async function registerOffline(opts = {}) {
     controlled,
     scope: registration.scope,
     serviceWorker: swUrl,
-    // Resolves with the new snapshot ({ cache, committedAt, manifests: { url: sha256 }, files }).
+    // Resolves with { committed: true, cache, committedAt, manifests: { url: sha256 }, files }, or { committed: false,
+    // reason } after an offline start. Rejects when a download fails: the previous snapshot then stays.
     commit: ({ manifest = null } = {}) => {
       const urls = [location.href, ...performance.getEntriesByType('resource').map((e) => e.name)]
         .filter((u) => u.startsWith(registration.scope));
