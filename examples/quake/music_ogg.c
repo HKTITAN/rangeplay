@@ -160,6 +160,7 @@ void music_ogg_mix(float *out, uint32_t frames, uint32_t rate, float gain) {
       out[i * 2 + 1] += gain * (ring[a * 2 + 1] + (ring[b * 2 + 1] - ring[a * 2 + 1]) * t);
       phase += step;
       uint32_t whole = (uint32_t)phase;
+      if (whole > ring_write - ring_read) whole = ring_write - ring_read; /* a source above twice the output rate */
       ring_read += whole;
       phase -= whole;
     }

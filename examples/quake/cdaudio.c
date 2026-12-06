@@ -21,7 +21,8 @@ static qboolean current_loops;
 
 void CDAudio_Play(byte track, qboolean looping) {
   if (!enabled) return;
-  if (current == track && music_ogg_playing()) return; /* a level restart asks again for the track it already plays */
+  /* a level restart asks again for the track it already plays */
+  if (current == track && current_loops == looping && music_ogg_playing()) return;
   char path[MAX_OSPATH];
   snprintf(path, sizeof path, "%s/music/track%02d.ogg", com_gamedir, track);
   if (!music_ogg_play(path, looping)) {

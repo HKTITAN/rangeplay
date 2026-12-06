@@ -41,7 +41,7 @@ level name also works, such as `?map=lq_e1m1`. The whole game is not installed i
   later Quake ports do, and the menu's CD Music Volume (`bgmvolume`) sets its volume. `music_ogg.c` decodes the track
   with [stb_vorbis](https://github.com/nothings/stb) on a thread of its own, about 1.5 s ahead of the mixer. It opens
   the track with `fopen`, which `platform.c` serves through `rp_read`, so the music streams from the store like every
-  other game file: a track downloads, at 12 KB/s of play, only when it plays, and a read that waits blocks the music
+  other game file: a track downloads, at about 9 KB/s of play, only when it plays, and a read that waits blocks the music
   thread, not the game. The music goes into the same audio ring as the sound effects, so the page's volume, mute and
   start-on-first-gesture apply to both.
 - **[engine.patch](engine.patch):** what the engine needed for LibreQuake (see below). It is GPL-2.0, like the code it changes.

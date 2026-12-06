@@ -43,7 +43,7 @@ static int have_bank;
 
 /* ---- songs: one list of events, in seconds from the start ---- */
 
-enum { EV_NOTE_OFF = 0x80, EV_NOTE_ON = 0x90, EV_CONTROL = 0xb0, EV_PROGRAM = 0xc0, EV_BEND = 0xe0, EV_TEMPO = 0xff };
+enum { EV_END = 0x00, EV_NOTE_OFF = 0x80, EV_NOTE_ON = 0x90, EV_CONTROL = 0xb0, EV_PROGRAM = 0xc0, EV_BEND = 0xe0, EV_TEMPO = 0xff };
 
 typedef struct {
   double time;
@@ -97,14 +97,18 @@ static int read_midi(builder_t *b, const uint8_t *data, uint32_t len, double *se
   if (len < 14 || memcmp(data, "MThd", 4) || be32(data + 4) < 6) return 0;
   int format = data[8] << 8 | data[9], tracks = data[10] << 8 | data[11];
   int16_t division = (int16_t)(data[12] << 8 | data[13]);
-  if (format > 1 || division == 0) return 0;
+  if (format > 1 || division == 0 || be32(data + 4) > len - 8) return 0;
   *seconds_per_tick = 0;
-  if (division < 0) *seconds_per_tick = 1.0 / ((-(division >> 8)) * (division & 0xff)); /* SMPTE: fixed time per tick */
+  if (division < 0) { /* SMPTE: frames a second times ticks a frame, a fixed time per tick */
+    int fps = -(division >> 8), per_frame = division & 0xff;
+    if (fps <= 0 || per_frame == 0) return 0;
+    *seconds_per_tick = 1.0 / (fps * per_frame);
+  }
   const uint8_t *p = data + 8 + be32(data + 4), *end = data + len;
   for (int t = 0; t < tracks && p + 8 <= end; t++) {
     if (memcmp(p, "MTrk", 4)) return 0;
     uint32_t tl = be32(p + 4);
-    const uint8_t *q = p + 8, *qe = q + tl > end ? end : q + tl;
+    const uint8_t *q = p + 8, *qe = tl > (uint32_t)(end - q) ? end : q + tl; /* no pointer overflow on wasm32 */
     p = qe;
     double tick = 0;
     uint8_t status = 0;
@@ -118,7 +122,10 @@ static int read_midi(builder_t *b, const uint8_t *data, uint32_t len, double *se
         uint32_t n = varlen(&q, qe);
         /* tempo in microseconds per quarter note: 24 bits, kept in channel, a and b */
         if (type == 0x51 && n == 3 && q + 3 <= qe) add(b, tick, EV_TEMPO, q[0], q[1], q[2]);
-        if (type == 0x2f) break;
+        if (type == 0x2f) { /* end of track: the song lasts until here, silence included */
+          add(b, tick, EV_END, 0, 0, 0);
+          break;
+        }
         q += n;
         status = 0;
       } else if (status == 0xf0 || status == 0xf7) { /* system exclusive: skipped */
@@ -178,7 +185,9 @@ static int read_mus(builder_t *b, const uint8_t *data, uint32_t len) {
         else if (x < 10) add(b, tick, EV_CONTROL, ch, controllers[x], y);
         break;
       case 5: break; /* end of measure */
-      case 6: return 140;
+      case 6: /* score end */
+        add(b, tick, EV_END, 0, 0, 0);
+        return 140;
       case 7: p++; break;
     }
     if (d & 0x80) tick += varlen(&p, end);
@@ -267,8 +276,10 @@ static struct {
   const gm_voice_t *v;
   int second;      /* the second voice of a double-voice instrument */
   uint32_t age;    /* when it started, for stealing the oldest */
+  uint64_t released; /* frame it was keyed off at */
 } voices[VOICES];
 static uint32_t clock_count;
+static uint64_t rendered; /* frames the chip has generated */
 
 static struct {
   uint8_t program, volume, expression, pan, sustain;
@@ -321,9 +332,11 @@ static void set_pan(int i) {
 static void set_frequency(int i, int key_on) {
   const gm_instrument_t *in = voices[i].instrument;
   int note = voices[i].note & 0xff;
-  if (in->flags & GM_FIXED_PITCH) note = in->fixed_note;
+  /* a fixed-pitch instrument (most drums) plays its own note, without the voice's note offset */
+  int offset = voices[i].v->base_note;
+  if (in->flags & GM_FIXED_PITCH) note = in->fixed_note, offset = 0;
   /* DMX, the sound library Doom shipped with, plays an octave above the MIDI note; GENMIDI banks are tuned for that */
-  double pitch = note + 12 + voices[i].v->base_note + channels[voices[i].channel].bend / 4096.0; /* bend: 2 semitones */
+  double pitch = note + 12 + offset + channels[voices[i].channel].bend / 4096.0; /* bend: 2 semitones */
   if (voices[i].second) pitch += ((in->fine_tuning / 2) - 64) / 32.0;
   double hz = 440.0 * pow(2.0, (pitch - 69) / 12.0);
   int block = 0, fnum = 0;
@@ -340,16 +353,24 @@ static void set_frequency(int i, int key_on) {
 static void key_off(int i) {
   voices[i].on = 0;
   voices[i].sustained = 0;
-  set_frequency(i, 0);
+  voices[i].released = rendered;
+  if (voices[i].instrument) set_frequency(i, 0);
 }
 
+/* The free voice released longest ago, so a note does not land on one still ringing; if every voice is busy, the oldest
+ * note's. The chip restarts a note's envelope only from a voice it has seen keyed off, so a voice keyed off since the
+ * last frame it generated gets one frame to see it (a 21-microsecond gap, which nobody hears). */
 static int free_voice(void) {
-  int best = 0;
+  int best = -1, oldest = 0;
   for (int i = 0; i < VOICES; i++) {
-    if (!voices[i].on) return i;
-    if (voices[i].age < voices[best].age) best = i;
+    if (!voices[i].on && (best < 0 || voices[i].released < voices[best].released)) best = i;
+    if (voices[i].age < voices[oldest].age) oldest = i;
   }
-  key_off(best); /* all busy: take the oldest note */
+  if (best < 0) key_off(best = oldest);
+  if (voices[best].released == rendered && rendered) {
+    int16_t frame[2];
+    OPL3_GenerateResampled(&chip, frame);
+  }
   return best;
 }
 
@@ -365,7 +386,7 @@ static void note_on(int c, int note, int velocity) {
     int i = free_voice();
     const gm_voice_t *v = &in->voice[k];
     int m = modulator(i);
-    voices[i] = (typeof(voices[i])){1, c, note | velocity << 8, 0, in, v, k, ++clock_count};
+    voices[i] = (typeof(voices[i])){1, c, note | velocity << 8, 0, in, v, k, ++clock_count, 0};
     reg(0x20 + m, v->mod[0]), reg(0x60 + m, v->mod[1]), reg(0x80 + m, v->mod[2]), reg(0xe0 + m, v->mod[3]);
     reg(0x20 + m + 3, v->car[0]), reg(0x60 + m + 3, v->car[1]), reg(0x80 + m + 3, v->car[2]), reg(0xe0 + m + 3, v->car[3]);
     set_level(i);
@@ -523,6 +544,7 @@ void music_render(float *out, uint32_t frames) {
     out += n * 2;
     frames -= n;
     position += (double)n / out_rate;
+    rendered += n;
     if (!song) tail -= (int)n;
   }
 }
