@@ -345,10 +345,10 @@ test('verify refuses a compressed block with bytes after the end of its stream, 
   const m = JSON.parse(await readFile(join(d.dist, 'manifest.json'), 'utf8'));
   const files = new FileTable(m), id = files.id('progs.dat'), [zhash, lengths] = m.compressed[files.hash(id)];
   const body = await readFile(join(d.dist, 'data', ...objectPath(zhash).split('/')));
-  // block 1 gets 3 junk bytes: still inflates in zlib, refused by DecompressionStream
+  // block 1 gets 3 junk bytes: zlib still inflates it; the Compression Streams spec refuses it (so does Node 26),
+  // Node 22's DecompressionStream does not, so verify takes the strict side
   const b1 = files.zBlock(id, 1);
   const junk = Buffer.concat([body.subarray(0, b1.end), Buffer.from([1, 2, 3]), body.subarray(b1.end)]);
-  await assert.rejects(inflateRaw(junk.subarray(b1.start, b1.end + 3), b1.size));
   const rehash = sha(junk).slice(0, 32);
   m.compressed[files.hash(id)] = [rehash, lengths.map((n, k) => (k === 1 ? n + 3 : n))];
   await mkdir(join(d.dist, 'data', rehash.slice(0, 2)), { recursive: true });
