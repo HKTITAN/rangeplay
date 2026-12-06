@@ -174,6 +174,10 @@ The worker keeps whatever same-origin files in its scope a run loads, so keep ot
 narrower `scope`). A commit's snapshot is whatever the host served at that moment: upload a deploy completely, with
 `manifest.json` last, before players load it.
 
+Workers started by other workers (tile-world's streamer, say) are matched to their run through the referrer of their
+requests, so a page served with `Referrer-Policy: no-referrer` or `strict-origin` cannot start them offline; the
+default policy works.
+
 `rangeplay doctor <page>` reports whether the page registers the worker, and warns when the worker cannot control the
 runtime (no `Service-Worker-Allowed`) or does not load.
 
