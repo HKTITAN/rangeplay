@@ -1,6 +1,6 @@
 {
   "name": "rangeplay",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Play-as-you-download for the web: run a native game engine in the browser and stream its data from any CDN with HTTP Range requests.",
   "type": "module",
   "license": "MIT",
