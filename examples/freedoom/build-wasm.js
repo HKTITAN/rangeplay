@@ -1,4 +1,5 @@
-// Builds the Doom engine (doomgeneric, GPL-2.0) with rangeplay's platform layer into examples/freedoom/wasm/.
+// Builds the Doom engine (doomgeneric, GPL-2.0) with rangeplay's platform layer and its OPL3 music player (music.c,
+// playing on Nuked OPL3, LGPL-2.1-or-later) into examples/freedoom/wasm/.
 //   node examples/freedoom/build-wasm.js        (needs Emscripten: emcc on PATH, or EMSDK set)
 // The output is committed, so the demo builds without Emscripten; rebuild it after changing platform.c.
 
@@ -7,10 +8,17 @@ import { existsSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { download } from '../shared/fetch.js';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const root = join(here, '..', '..');
 const DOOMGENERIC = { repo: 'https://github.com/ozkl/doomgeneric.git', commit: 'dcb7a8dbc7a16ce3dda29382ac9aae9d77d21284' };
+// The OPL3 chip music.c plays Doom's music on: Nuked OPL3 by nukeykt, LGPL-2.1-or-later, two files at a pinned commit
+const NUKED_OPL3 = 'https://raw.githubusercontent.com/nukeykt/Nuked-OPL3/765ec962e473aeb767e4cba74ffdc8f588ffbfe8/';
+const NUKED_FILES = {
+  'opl3.c': '59eb873fdb6d52bc7977a0fcbb97c1bae03dd71cc88e3acddbcc01b7121bfe03',
+  'opl3.h': 'a84266b8d71a4929f15f573afbe407fd24310b77757d855835dacabf68763679',
+};
 
 // doomgeneric's own Emscripten makefile, minus its SDL front end, SDL sound and stdio WAD reader (platform.c replaces them)
 const SOURCES = `dummy am_map doomdef doomstat dstrings d_event d_items d_iwad d_loop d_main d_mode d_net f_finale f_wipe
@@ -33,6 +41,9 @@ if (!existsSync(join(src, '.git'))) {
 git(['fetch', '-q', '--depth', '1', 'origin', DOOMGENERIC.commit], src);
 git(['checkout', '-q', '--force', DOOMGENERIC.commit], src);
 
+const opl = join(here, '.build', 'nuked-opl3');
+for (const [name, sha256] of Object.entries(NUKED_FILES)) await download(NUKED_OPL3 + name, join(opl, name), sha256);
+
 const emsdk = process.env.EMSDK;
 const emcc = emsdk ? join(emsdk, 'upstream', 'emscripten', process.platform === 'win32' ? 'emcc.exe' : 'emcc') : 'emcc';
 const env = { ...process.env };
@@ -43,8 +54,8 @@ const out = join(here, 'wasm');
 await mkdir(out, { recursive: true });
 const args = [
   ...SOURCES.map((s) => join(dg, s + '.c')),
-  join(here, 'platform.c'),
-  '-I', dg, '-I', join(root, 'native'), '-I', join(here, 'compat'),
+  join(here, 'platform.c'), join(here, 'music.c'), join(opl, 'opl3.c'),
+  '-I', dg, '-I', join(root, 'native'), '-I', join(here, 'compat'), '-I', opl,
   '-DFEATURE_SOUND',                           // sound effects through platform.c's mixer and rangeplay's audio ring
   '-O2', '-w', ...(process.env.DEBUG_WASM ? ['--profiling-funcs', '-sASSERTIONS=1', ...(process.env.DEBUG_WASM === 'ubsan' ? ['-fsanitize=undefined', '-g'] : [])] : []),
   '-pthread', '-sPROXY_TO_PTHREAD',            // main() runs in a pthread, where rp_read may block
@@ -57,6 +68,6 @@ const args = [
   '-sEXPORTED_RUNTIME_METHODS=wasmMemory,HEAPU32,FS,callMain,ccall',
   '-o', join(out, 'doom.js'),
 ];
-console.log('compiling ' + (SOURCES.length + 1) + ' files with ' + emcc);
+console.log('compiling ' + (SOURCES.length + 3) + ' files with ' + emcc);
 execFileSync(emcc, args, { stdio: 'inherit', env });
 console.log('wrote examples/freedoom/wasm/doom.js and doom.wasm');

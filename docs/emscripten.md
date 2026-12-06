@@ -158,6 +158,20 @@ Pass its address as `audioOffset` to `attachWasm`. The page starts playback at t
 [`platform.c`](../examples/freedoom/platform.c) has a complete 8-channel sound-effects mixer that loads sounds from the
 WAD through `rp_read` the first time each plays.
 
+### Music
+
+Mix music into the same ring as the sound effects, rather than playing it some other way on the page: the page's
+volume, mute and start-on-first-gesture then cover both, and music paced by the ring stops when the ring is not being
+played. Both examples do this.
+
+- **Synthesized music** (MIDI, trackers): render it inside your mixer, as many frames as you mix. Freedoom's
+  [`music.c`](../examples/freedoom/music.c) plays MIDI on an emulated OPL3 chip with the instruments from the WAD, and
+  its song position advances by the frames it renders.
+- **Streamed music** (Ogg Vorbis, MP3): read the file with `rp_read` like any game file, but on a thread of its own, and
+  decode into a buffer the mixer reads. A read of a part still downloading then blocks the music thread, not the game.
+  Quake's [`music_ogg.c`](../examples/quake/music_ogg.c) opens the track with `fopen` (served through `rp_read`), decodes
+  with stb_vorbis about 1.5 s ahead, and plays silence if the buffer runs dry.
+
 ## 8. Boot set and background install
 
 Load the game with `record: true`, play to where you want a fresh visit to land (the title screen, the first level),
