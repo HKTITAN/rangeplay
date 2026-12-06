@@ -205,12 +205,13 @@ static void frame(void) {
 void CDAudio_Mix(float *out, uint32_t frames, uint32_t rate);
 
 /* Waits (in real time) for the map's track to start decoding, then mixes two seconds of it and reports its level.
- * Returns 0 when the map asks for a track that is in the game but does not play. */
+ * Returns 0 when the map asks for a track that is missing, or that is there but does not play. */
 static int report_music(char *details, size_t size) {
   static float buf[4096 * 2];
   char path[MAX_OSPATH];
-  snprintf(path, sizeof path, "%s/music/track%02d.ogg", com_gamedir, cl.cdtrack);
   struct stat st;
+  snprintf(path, sizeof path, "%s/music/track%02d.ogg", com_gamedir, cl.cdtrack);
+  if (stat(path, &st) != 0) snprintf(path, sizeof path, "id1/music/track%02d.ogg", cl.cdtrack); /* as CDAudio_Play */
   if (cl.cdtrack > 0 && stat(path, &st) != 0) { /* the map has music, and the game should have shipped it */
     snprintf(details, size, " music: track %d is missing (%s)", cl.cdtrack, path);
     return 0;
