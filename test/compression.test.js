@@ -358,3 +358,42 @@ test('verify refuses a compressed block with bytes after the end of its stream, 
   assert.equal(r.ok, false);
   assert.match(r.corrupt.join('\n'), /compressed block 1 has 3 bytes after the end of its stream/);
 });
+
+test('compaction moves inflated blocks of compressed objects, and reads stay correct while it runs', async (t) => {
+  const d = await dataset(game(), Z);
+  const srv = await startServer(d.dist);
+  t.after(async () => { await srv.close(); await d.cleanup(); });
+  const cacheDir = join(d.dir, 'cache');
+  await mkdir(cacheDir);
+  const all = (files, contents) => Object.keys(contents).map((n) => [files.id(n), 0, contents[n].length]);
+
+  // version 1, read whole into the persistent store
+  const v1 = await loadFiles(srv.base);
+  const one = startCore(v1, { store: opfsStoreAt(cacheDir, v1) });
+  check(await readOnThreads(one, all(v1, d.contents)), all(v1, d.contents), d.contents, v1);
+  one.core.close();
+
+  // version 2 changes the two biggest files: their old inflated blocks are dead space in the store
+  const contents = { ...d.contents, 'maps/e1m1.bsp': mixed(320000, 8192, 90), 'progs.dat': text(90000, 91) };
+  for (const name of ['maps/e1m1.bsp', 'progs.dat']) await writeFile(join(d.src, ...name.split('/')), contents[name]);
+  await pack({ src: d.src, out: d.dist, name: 'z', ...Z });
+  const v2 = await loadFiles(srv.base);
+  assert.notEqual(v2.version, v1.version);
+  const store = opfsStoreAt(cacheDir, v2, { autoCompact: false, compactStepBytes: 8192 });
+  const two = startCore(v2, { store });
+  const reads = edgeReads(v2, contents);
+  const [r, results] = await Promise.all([store.compact(), readOnThreads(two, reads, 4)]);
+  check(results, reads, contents, v2);
+  assert.ok(r.steps > 1 && r.after < r.before, JSON.stringify(r));
+  const changed = ['maps/e1m1.bsp', 'progs.dat'].reduce((n, p) => n + v2.objectSize(v2.id(p)), 0);
+  const fetched = two.core.snapshot().bytesFetched;
+  assert.ok(fetched > 0 && fetched <= changed, `fetched ${fetched} bytes; only the changed files' ${changed} were new`);
+  two.core.close();
+
+  // reopened after the compaction: every block of version 2 is there, inflated, and nothing is fetched or inflated
+  const three = startCore(v2, { store: opfsStoreAt(cacheDir, v2, { autoCompact: false }) });
+  check(await readOnThreads(three, all(v2, contents)), all(v2, contents), contents, v2);
+  assert.equal(three.core.snapshot().bytesFetched, 0);
+  assert.equal(three.core.snapshot().blocksInflated, 0);
+  three.core.close();
+});
