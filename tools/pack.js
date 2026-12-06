@@ -11,7 +11,7 @@
 // bytes (format 3 in docs/protocol.md), so a range read fetches only the blocks it covers. A block that does not shrink
 // is stored raw, and an object that does not shrink at all stays raw under its content hash, as before.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
 import { createReadStream } from 'node:fs';
 import { copyFile, link, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -71,11 +71,12 @@ async function putObject(out, hash, size, write) {
 // Returns { hash, size, lengths } of what it wrote (length 0: the block is stored raw), or null when nothing shrinks
 // (and then removes tmp).
 async function compressTo(tmp, source, size, blockSize, level) {
-  const input = typeof source === 'string' ? await open(source, 'r') : null;
-  const output = await open(tmp, 'w');
-  const h = createHash('sha256'), lengths = [], buf = Buffer.alloc(input ? Math.min(blockSize, size) : 0);
-  let saved = 0, written = 0;
+  const h = createHash('sha256'), lengths = [];
+  let saved = 0, written = 0, input = null, output = null;
   try {
+    input = typeof source === 'string' ? await open(source, 'r') : null;
+    output = await open(tmp, 'w');
+    const buf = Buffer.alloc(input ? Math.min(blockSize, size) : 0);
     for (let at = 0; at < size; at += blockSize) {
       const n = Math.min(blockSize, size - at);
       let raw;
@@ -97,7 +98,7 @@ async function compressTo(tmp, source, size, blockSize, level) {
     }
   } finally {
     await input?.close();
-    await output.close();
+    await output?.close();
   }
   if (!saved) {
     await rm(tmp, { force: true });
@@ -134,11 +135,11 @@ export async function pack({
   let wire = 0;            // bytes of the objects as served
   // Stores content under its own hash, or compressed under the hash of the compressed bytes. `source` is a path or a
   // buffer. Returns the bytes written, or -1 when the object was already there.
-  let tmpCount = 0;
   const store = async (hash, size, source, write) => {
     if (compress && size > 0) {
       await mkdir(join(out, 'data'), { recursive: true });
-      const tmp = join(out, 'data', `.compress-${process.pid}-${tmpCount++}`);
+      // unique per call: two packs into one folder at once must not share a temp file
+      const tmp = join(out, 'data', `.compress-${process.pid}-${randomBytes(8).toString('hex')}`);
       try {
         const z = await compressTo(tmp, source, size, compressBlock, compressLevel);
         if (z) {
