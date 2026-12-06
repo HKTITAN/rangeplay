@@ -7,10 +7,11 @@
 // it is kept twice. Neither is anything sent or answered with Cache-Control no-store or private.
 //
 // How versions stay together:
-// - One run, one source. The page's navigation decides: if the network answers it, the whole run uses the network
-//   and never falls back to stored files (a run that half fails fails, as it would without the worker); if the network
-//   fails (or says nothing for navigationTimeoutMs while a snapshot exists), the whole run is served from the snapshot.
-//   A run never mixes stored files with downloaded ones.
+// - One run, one source. A page's navigation decides for that page and the workers it starts: if the network answers
+//   it, the whole run uses the network and never falls back to stored files (a run that half fails fails, as it would
+//   without the worker); if the network fails (or says nothing for navigationTimeoutMs while the snapshot holds the
+//   page), the whole run is served from the snapshot. A run never mixes stored files with downloaded ones, and runs in
+//   other tabs do not change its mind.
 // - The snapshot is one deploy. When an online run reaches its first frame the page calls commit() (offline.js). The
 //   worker then downloads every file of the new snapshot again, at once: the files this run loaded plus those of the
 //   previous snapshot (other games on the same site, which share the runtime), and keeps the result only if every
@@ -82,16 +83,40 @@ async function writeMeta(key, value) {
 }
 const currentSnapshot = () => readMeta(POINTER);
 
-// Online or offline, as the last navigation found it. Kept in the cache too: the browser stops idle workers.
-let offlineMode = null;
-async function isOffline() {
-  if (offlineMode === null) offlineMode = (await readMeta(MODE))?.offline === true;
-  return offlineMode;
+// Online or offline, per run. A page's navigation decides for that page (its client id); a worker it starts inherits
+// the decision, and so do that worker's workers. A client the worker knows nothing about (a page that loaded around
+// it, after a hard reload) is online: network only, no fallback. Kept in the cache too: the browser stops idle workers.
+let modes = null;              // client id -> { offline, at }
+// URL -> whether it was last served offline. Some requests carry no usable client id: a worker's own requests when the
+// browser gave its script request no resultingClientId, and (Chromium) every request of a worker started by a worker.
+// Those follow the worker's script URL, or the module that imports them (the referrer).
+const served = new Map();
+async function loadModes() {
+  modes ??= new Map(Object.entries((await readMeta(MODE)) || {}));
+  return modes;
 }
-async function setOffline(value) {
-  if (offlineMode === value) return;
-  offlineMode = value;
-  await writeMeta(MODE, { offline: value });
+async function setMode(id, offline) {
+  if (!id) return;
+  const m = await loadModes();
+  if (m.get(id)?.offline === offline) return;
+  const now = Date.now();
+  for (const [k, v] of m) if (now - v.at > 2 * 86400_000) m.delete(k);   // pages long closed
+  m.set(id, { offline, at: now });
+  await writeMeta(MODE, Object.fromEntries(m));
+}
+async function isOffline(id) {
+  if (!id) return false;
+  const known = (await loadModes()).get(id);
+  if (known) return known.offline;
+  if (served.size) {
+    const client = await self.clients?.get(id);
+    if (client && served.has(client.url)) {
+      const offline = served.get(client.url);
+      await setMode(id, offline);
+      return offline;
+    }
+  }
+  return false;
 }
 
 async function lookup(request, meta) {
@@ -119,23 +144,28 @@ function fetchWithin(request, ms) {
   return fetch(request, { signal: abort.signal }).finally(() => clearTimeout(timer));
 }
 
-async function respond(request, waitUntil = () => {}) {
+// ids: the fetch event's clientId (who asks) and resultingClientId (the page or worker the request creates).
+async function respond(request, waitUntil = () => {}, { clientId = '', resultingClientId = '' } = {}) {
   if (request.mode === 'navigate') {
     const meta = await currentSnapshot();
+    const stored = await lookup(request, meta);
     let res;
     try {
-      res = await fetchWithin(request, meta ? config.navigationTimeoutMs : 0);
+      // a network that says nothing for a while counts as offline, but only when the snapshot can answer instead
+      res = await fetchWithin(request, stored ? config.navigationTimeoutMs : 0);
     } catch (err) {
-      const hit = await lookup(request, meta);
-      if (!hit) throw err;
-      await setOffline(true);
-      return isolate(hit);
+      if (!stored) throw err;
+      await setMode(resultingClientId, true);
+      return isolate(stored);
     }
-    await setOffline(false);
+    await setMode(resultingClientId, false);
     if (cacheable(res)) waitUntil(stage(request.url).catch(() => {}));
     return res;
   }
-  if (await isOffline()) {
+  const offline = clientId ? await isOffline(clientId) : served.get(request.referrer) === true;
+  served.set(request.url, offline);
+  if (request.destination === 'worker' && resultingClientId) await setMode(resultingClientId, offline);
+  if (offline) {
     const hit = await lookup(request);
     return hit ? isolate(hit) : fetch(request);
   }
@@ -173,8 +203,8 @@ function commit(args, now) {
 // what it loaded before this worker controlled it (the first visit); manifest: the game's manifest URL, whose hash
 // names the snapshot; version: snapshots of another version are not built on.
 // Resolves with { committed: true, ...snapshot }, or { committed: false, reason } when this run started offline.
-async function commitNow({ since, urls = [], manifest = null, version = '' }, now = Date.now()) {
-  if (await isOffline()) return { committed: false, reason: 'this run started offline: there is nothing newer to keep' };
+async function commitNow({ since, urls = [], manifest = null, version = '', client = '' }, now = Date.now()) {
+  if (await isOffline(client)) return { committed: false, reason: 'this run started offline: there is nothing newer to keep' };
   const staging = await caches.open(names().staging);
   const stamped = [];
   for (const req of await staging.keys()) {
@@ -211,6 +241,11 @@ async function commitNow({ since, urls = [], manifest = null, version = '' }, no
     if (url === manifestUrl || (old?.manifests && url in old.manifests && old.version === version)) manifests[url] = await sha256(res.clone());
   }
   if (manifestUrl && !manifests[manifestUrl]) throw new Error(manifestUrl + ' could not be downloaded again');
+  // A deploy uploaded file by file (manifest last) while we downloaded: the files may straddle two versions.
+  for (const url of Object.keys(manifests)) {
+    const again = await fetch(url, { cache: 'no-cache' });
+    if (!cacheable(again) || (await sha256(again)) !== manifests[url]) throw new Error(url + ' changed during the commit: try again later');
+  }
   const id = (manifestUrl ? manifests[manifestUrl].slice(0, 16) : 'shell') + '-' + now.toString(36);
   const name = PREFIX + ' ' + (version ? version + ' ' : '') + id + ' ' + scope();
   const snap = await caches.open(name);
@@ -233,7 +268,8 @@ async function collect(keep) {
 async function clear() {
   await collect(null);
   await Promise.all(Object.values(names()).map((n) => caches.delete(n)));
-  offlineMode = null;
+  modes = null;
+  served.clear();
 }
 
 self.rangeplayOffline = { PREFIX, config, shouldHandle, cacheable, isolate, lookup, respond, commit, clear, currentSnapshot, isOffline };
@@ -247,12 +283,12 @@ self.addEventListener('activate', (event) => event.waitUntil((async () => {
 })()));
 self.addEventListener('fetch', (event) => {
   if (!shouldHandle(event.request)) return;
-  event.respondWith(respond(event.request, (p) => event.waitUntil(p)));
+  event.respondWith(respond(event.request, (p) => event.waitUntil(p), event));
 });
 self.addEventListener('message', (event) => {
   const m = event.data || {};
   const reply = (body) => event.ports[0]?.postMessage(body);
-  const run = m.type === 'rangeplay-offline:commit' ? commit(m)
+  const run = m.type === 'rangeplay-offline:commit' ? commit({ ...m, client: event.source?.id || '' })
     : m.type === 'rangeplay-offline:status' ? currentSnapshot()
     : m.type === 'rangeplay-offline:clear' ? clear().then(() => null)
     : null;

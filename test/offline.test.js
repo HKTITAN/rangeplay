@@ -62,8 +62,9 @@ class MemoryCacheStorage {
 // A site (path -> body) behind a network that can be off, fail some paths, or hang.
 function makeWorker() {
   const site = new Map();
-  const net = { online: true, failing: new Set(), hang: false, fetched: [] };
-  const fetch = (req, init = {}) => {
+  const net = { online: true, failing: new Set(), hang: false, delayMs: 0, fetched: [] };
+  const fetch = async (req, init = {}) => {
+    if (net.delayMs) await sleep(net.delayMs);
     const url = typeof req === 'string' ? req : req.url;
     net.fetched.push(url);
     const path = new URL(url).pathname;
@@ -79,20 +80,31 @@ function makeWorker() {
     }));
   };
   const caches = new MemoryCacheStorage();
-  const self = { registration: { scope: SCOPE }, addEventListener() {}, skipWaiting() {}, clients: { claim: async () => {} } };
+  const clientUrls = new Map();   // worker client id -> its script URL, for self.clients.get()
+  const self = {
+    registration: { scope: SCOPE }, addEventListener() {}, skipWaiting() {},
+    clients: { claim: async () => {}, get: async (id) => (clientUrls.has(id) ? { id, url: clientUrls.get(id) } : undefined) },
+  };
   const context = vm.createContext({ self, caches, fetch, Request, Response, Headers, URL, AbortController, crypto: globalThis.crypto, console, Date, setTimeout, clearTimeout });
   vm.runInContext(SW_SOURCE, context, { filename: 'offline-sw.js' });
   const sw = self.rangeplayOffline;
   // What the browser does with a fetch event: the worker answers only what shouldHandle() accepts.
-  const get = async (path, { range = null } = {}) => {
+  // client: the page (or worker) asking; navigate: a page load, which creates client `client`; worker: the id of the
+  // worker a worker-script request creates (resultingClientId, unless noResultingId: some browsers leave it empty).
+  const get = async (path, { range = null, client = 'tab1', navigate, worker = null, noResultingId = false, referrer = '' } = {}) => {
     const url = new URL(path, SCOPE).href;
-    const navigate = !/\.[a-z]+$/.test(new URL(url).pathname);
-    const request = navigate
-      ? { url, method: 'GET', mode: 'navigate', cache: 'default', headers: new Headers() }
-      : new Request(url, { headers: range ? { Range: range } : {} });
+    navigate ??= !worker && !/\.[a-z]+$/.test(new URL(url).pathname);
+    const plain = (mode, destination) => ({ url, method: 'GET', mode, destination, referrer, cache: 'default', headers: new Headers() });
+    let request, ids;
+    if (navigate) [request, ids] = [plain('navigate', 'document'), { clientId: '', resultingClientId: client }];
+    else if (worker) {
+      clientUrls.set(worker, url);
+      [request, ids] = [plain('same-origin', 'worker'), { clientId: client, resultingClientId: noResultingId ? '' : worker }];
+    } else if (referrer) [request, ids] = [plain('same-origin', 'worker'), { clientId: client, resultingClientId: '' }];
+    else [request, ids] = [new Request(url, { headers: range ? { Range: range } : {} }), { clientId: client, resultingClientId: '' }];
     if (!sw.shouldHandle(request)) return { bypassed: true };
     const pending = [];
-    const res = await sw.respond(request, (p) => pending.push(p));
+    const res = await sw.respond(request, (p) => pending.push(p), ids);
     await Promise.all(pending);
     return { res, text: await res.text() };
   };
@@ -115,7 +127,7 @@ async function run(w, { game = 'game', commit = true } = {}) {
   await sleep(2);
   const got = {};
   for (const path of files(game)) got[path] = (await w.get(path)).text;
-  const snapshot = commit ? await w.sw.commit({ since, manifest: `${SCOPE}${game}/dist/manifest.json` }) : null;
+  const snapshot = commit ? await w.sw.commit({ since, manifest: `${SCOPE}${game}/dist/manifest.json`, client: 'tab1' }) : null;
   await sleep(2);
   return { got, snapshot };
 }
@@ -171,7 +183,7 @@ test('offline: a committed run starts with no network, with the isolation header
   assert.equal((await w.get('/game/?wad=1')).text, 'page game v1');
   assert.equal((await w.get('/game')).text, 'page game v1');
   // and committing an offline run keeps the snapshot
-  assert.equal((await w.sw.commit({ since: 0 })).committed, false);
+  assert.equal((await w.sw.commit({ since: 0, client: 'tab1' })).committed, false);
 });
 
 test('offline: an online run never falls back to stored files, so it cannot mix versions', async () => {
@@ -321,6 +333,79 @@ test('offline: commit refuses a manifest this run did not load, and a version ch
   assert.equal(Object.keys(snap.manifests).length, 0);
 });
 
+
+test('offline: each tab keeps its own mode, so another tab cannot mix versions into a run', async () => {
+  const w = makeWorker();
+  deploy(w, 'v1');
+  await run(w);
+  deploy(w, 'v2');
+  // tab A starts online on v2
+  assert.equal((await w.get('/game/', { client: 'A' })).text, 'page game v2');
+  assert.equal((await w.get('/src/host.js', { client: 'A' })).text, 'host v2');
+  // tab B's navigation hits a network blip and starts offline, on v1
+  w.net.failing.add('/game/');
+  assert.equal((await w.get('/game/', { client: 'B' })).text, 'page game v1');
+  w.net.failing.clear();
+  // each run goes on from its own source
+  assert.equal((await w.get('/game/engine.js', { client: 'A' })).text, 'engine game v2');
+  assert.equal((await w.get('/game/dist/manifest.json', { client: 'A' })).text, '{"game":"game","v":"v2"}');
+  assert.equal((await w.get('/game/engine.js', { client: 'B' })).text, 'engine game v1');
+  assert.equal((await w.get('/game/dist/manifest.json', { client: 'B' })).text, '{"game":"game","v":"v1"}');
+  // a page the worker never saw navigate (a hard reload bypasses it) is online: no stored files
+  w.net.online = false;
+  await assert.rejects(w.get('/game/engine.js', { client: 'reloaded' }), /Failed to fetch/);
+});
+
+test('offline: the workers a page starts, and theirs, follow the page', async () => {
+  for (const noResultingId of [false, true]) {
+    const w = makeWorker();
+    deploy(w, 'v1');
+    w.set('/src/io-worker.js', 'io v1');
+    w.set('/game/wasm/doom.js', 'doom v1');
+    const since = Date.now();
+    await sleep(2);
+    for (const path of GAME) await w.get(path);
+    await w.get('/src/io-worker.js', { worker: 'io' });
+    await w.get('/game/wasm/doom.js', { client: 'io', worker: 'pthread' });
+    await w.sw.commit({ since, manifest: SCOPE + 'game/dist/manifest.json', client: 'tab1' });
+    deploy(w, 'v2');
+    w.set('/src/io-worker.js', 'io v2');
+    w.set('/game/wasm/doom.js', 'doom v2');
+    w.net.online = false;
+    assert.equal((await w.get('/game/', { client: 'off' })).text, 'page game v1');
+    w.net.online = true;   // back mid-start: the offline run's workers still use the snapshot
+    assert.equal((await w.get('/src/io-worker.js', { client: 'off', worker: 'io2', noResultingId })).text, 'io v1');
+    assert.equal((await w.get('/game/wasm/doom.js', { client: 'io2', worker: 'pthread2', noResultingId })).text, 'doom v1');
+    assert.equal((await w.get('/game/engine.js', { client: 'pthread2' })).text, 'engine game v1', noResultingId ? 'no resultingClientId' : '');
+    // Chromium: the modules a nested worker imports come with no client id; they follow the module importing them
+    assert.equal((await w.get('/src/host.js', { client: '', referrer: SCOPE + 'game/wasm/doom.js' })).text, 'host v1');
+    assert.equal((await w.get('/game/dist/manifest.json', { client: '', referrer: SCOPE + 'src/host.js' })).text, '{"game":"game","v":"v1"}');
+    assert.equal((await w.get('/game/engine.js', { client: '', referrer: SCOPE + 'unknown.js' })).text, 'engine game v2', 'unknown: online');
+  }
+});
+
+test('offline: a slow page the snapshot cannot answer still loads', async () => {
+  const w = makeWorker();
+  w.sw.config.navigationTimeoutMs = 30;
+  deploy(w, 'v1');
+  await run(w);
+  w.set('/other/', 'other page');
+  w.net.delayMs = 80;
+  assert.equal((await w.get('/other/', { client: 'C' })).text, 'other page');
+});
+
+test('offline: a commit during an upload that changes the manifest is dropped', async () => {
+  const w = makeWorker();
+  deploy(w, 'v1');
+  const since = Date.now();
+  await sleep(2);
+  for (const path of GAME) await w.get(path);
+  let n = 0;
+  const realGet = w.site.get.bind(w.site);
+  w.site.get = (path) => (path === '/game/dist/manifest.json' && ++n > 1 ? { body: '{"v":"v2"}' } : realGet(path));
+  await assert.rejects(w.sw.commit({ since, manifest: SCOPE + 'game/dist/manifest.json', client: 'tab1' }), /changed during the commit/);
+  assert.equal(await w.sw.currentSnapshot(), null);
+});
 
 test('offline: the default scope is the deepest folder holding the page and the runtime', () => {
   assert.equal(offlineScope('https://a.test/examples/freedoom/', 'https://a.test/src/offline.js'), 'https://a.test/');
