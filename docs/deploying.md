@@ -116,6 +116,66 @@ reading them.
 Give `manifest.json` (and `bootset.json`) a short cache lifetime, or `no-cache`, since they are the only files whose
 contents change at the same URL.
 
+## Offline start
+
+The game's data stays on the player's device (the persistent store), but without help the browser still needs the
+network to load the page, the runtime, the engine and the manifest. Opt in to a service worker that keeps those, and a
+game played once starts again with no network:
+
+```js
+import { start } from 'rangeplay/host';
+import { registerOffline } from 'rangeplay/offline';
+
+const offline = await registerOffline();   // before start(): the workers it starts must be covered too
+const game = await start({
+  // ...
+  onFirstFrame: () => offline.commit({ manifest: './dist/manifest.json' }),
+});
+```
+
+The worker is `src/offline-sw.js`. What it does:
+
+- **Online, the network always answers first**, so a deploy is picked up on the next online load. Every same-origin
+  GET in its scope is also written to a staging cache.
+- **`commit()` makes this run's files the offline set.** Call it once the game has drawn its first frame. The worker
+  builds a new snapshot from the previous one plus everything this run loaded, then switches to it in one step and
+  deletes the old one. The snapshot's cache name carries the SHA-256 of the manifest it was committed with (also in
+  `await offline.status()`).
+- **Offline, it answers from the snapshot only.** The page, the engine and the manifest in it were loaded by the same
+  run, so an engine never meets a manifest from another deploy: a run that fetched a new manifest but failed before its
+  first frame commits nothing, and the last working set stays. Back online, the next run that reaches its first frame
+  replaces the snapshot.
+- **Game data is never touched.** Requests with a `Range` header and content-addressed objects (`data/xx/<hash>`) go
+  straight to the network and the store, so nothing is stored twice.
+- Responses from the snapshot carry `Cross-Origin-Opener-Policy`, `Cross-Origin-Embedder-Policy` and
+  `Cross-Origin-Resource-Policy` (added if a stored response lacks them), so the page stays cross-origin isolated
+  offline.
+
+Its scope is, by default, the deepest folder that holds both the page and the runtime (on the demo site, `/`), because
+the runtime's workers must be covered too. A service worker may only control its own folder unless the host allows
+more, so serve `offline-sw.js` with:
+
+```
+Service-Worker-Allowed: /
+```
+
+(or the scope itself), and `Cache-Control: no-cache` so an update of the worker is found at once. `rangeplay serve`
+sends both; `vercel.json` in this repository shows the Vercel configuration. Alternatively copy `offline-sw.js` to the
+scope's folder and pass `registerOffline({ serviceWorker: '/offline-sw.js' })`.
+
+Options: `serviceWorker`, `scope`, `version` (snapshots of another version are not built on: change it to start the
+offline set afresh, for instance after changing the runtime's protocol), `timeoutMs` (how long to wait for the worker
+before starting without it, default 4 s). `offline.unregister()` deletes the snapshots and removes the worker.
+`registerOffline()` never throws: on an insecure origin or a browser without service workers it returns a handle with
+`supported: false` whose methods do nothing.
+
+Every game in one scope shares the snapshot, so the runtime files in it come from the most recent run of any game.
+That is safe while the runtime and the games are deployed together, as on the demo site; if you deploy them
+separately and change the runtime's protocol, bump `version`.
+
+`rangeplay doctor <page>` reports whether the page registers the worker, and warns when the worker cannot control the
+runtime (no `Service-Worker-Allowed`) or does not load.
+
 ## Moving or archiving a game
 
 ```bash

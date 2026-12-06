@@ -7,7 +7,8 @@
 // - a sample of objects: present, answering byte ranges with 206 and the right Content-Range, not an HTML fallback
 //   page, not compressed on the fly (ranges would count bytes of the compressed body), cached as immutable, CORS when
 //   they live on another origin; and the bytes of one of them must hash to its name;
-// - the boot set: present, and recorded against files that still exist.
+// - the boot set: present, and recorded against files that still exist;
+// - offline start: whether the page registers rangeplay's service worker, and whether that worker may control it.
 //
 // Every check yields { level: 'ok' | 'note' | 'warn' | 'fail', what, detail }.
 
@@ -48,11 +49,11 @@ export async function doctor({ url, page = null, manifest = null, bootset = null
   const candidates = manifestUrl ? [manifestUrl] : [new URL('manifest.json', page).href, new URL('dist/manifest.json', page).href];
 
   // ---- the page ----
-  let pageOrigin = null;
+  let pageOrigin = null, pageHtml = '';
   if (page) {
     try {
       const res = await get(page);
-      await res.body?.cancel();
+      pageHtml = res.ok ? await res.text() : (await res.body?.cancel(), '');
       pageOrigin = new URL(res.url || page).origin;
       if (!res.ok) add('fail', 'page answers HTTP ' + res.status, page);
       else add('ok', 'page answers 200', page);
@@ -68,6 +69,8 @@ export async function doctor({ url, page = null, manifest = null, bootset = null
       add('fail', 'page did not load: ' + e.message, page);
     }
   }
+
+  if (pageHtml) await checkOffline({ page: new URL(page), html: pageHtml, get, add });
 
   // ---- the manifest ----
   let files = null, res = null;
@@ -239,6 +242,66 @@ export async function doctor({ url, page = null, manifest = null, bootset = null
     add('warn', 'boot set is not valid: ' + e.message, bootsetUrl);
   }
   return finish(checks);
+}
+
+// ---- offline start: does the page register rangeplay's service worker, and can that worker cover the runtime? ----
+// The page's module scripts are read one level deep for registerOffline(); the worker is offline-sw.js next to the
+// offline.js they import, unless they name one with `serviceWorker: '...'`.
+async function checkOffline({ page, html, get, add }) {
+  const sources = [[page.href, html]];
+  for (const m of html.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)) {
+    const src = new URL(m[1], page);
+    if (src.origin !== page.origin) continue;
+    try {
+      const r = await get(src.href);
+      if (r.ok) sources.push([src.href, await r.text()]);
+      else await r.body?.cancel();
+    } catch {}
+  }
+  const found = sources.find(([, text]) => /\bregisterOffline\s*\(/.test(text));
+  if (!found) {
+    add('note', 'offline start is off: the page does not call registerOffline()',
+      'returning players need the network to load the page and the engine, even with the game on their device (docs/deploying.md, "Offline start")');
+    return;
+  }
+  const [from, text] = found;
+  const named = /serviceWorker\s*:\s*["']([^"']+)["']/.exec(text);
+  const lib = /["']([^"']*\/offline\.js)["']/.exec(text);
+  const sw = named ? new URL(named[1], page) : lib ? new URL('offline-sw.js', new URL(lib[1], from)) : null;
+  if (!sw) {
+    add('ok', 'offline start: the page calls registerOffline()', from);
+    return;
+  }
+  let r;
+  try {
+    r = await get(sw.href);
+    await r.body?.cancel();
+  } catch (e) {
+    add('warn', 'offline start: the service worker did not load: ' + e.message, sw.href);
+    return;
+  }
+  if (!r.ok) {
+    add('warn', 'offline start: the service worker answers HTTP ' + r.status, sw.href + ': upload it with the runtime, or the page starts without offline support');
+    return;
+  }
+  if (!/javascript/i.test(r.headers.get('content-type') || '')) {
+    add('warn', 'offline start: the service worker is served as ' + (r.headers.get('content-type') || 'no type'), 'browsers register only JavaScript: serve ' + sw.href + ' as text/javascript');
+    return;
+  }
+  // The worker must control the page and the runtime: by default the deepest folder holding both.
+  const dir = (u) => new URL('.', u).pathname.split('/');
+  const a = dir(page), b = dir(sw);
+  let i = 0;
+  while (i < a.length - 1 && i < b.length - 1 && a[i] === b[i]) i++;
+  const scope = a.slice(0, i).join('/') + '/';
+  const swDir = new URL('.', sw).pathname;
+  const allowed = r.headers.get('service-worker-allowed');
+  if (scope !== swDir && !(allowed && scope.startsWith(new URL(allowed, sw).pathname))) {
+    add('warn', 'offline start: the service worker cannot control ' + scope,
+      'it lives in ' + swDir + ': serve it with "Service-Worker-Allowed: ' + scope + '" (or "/"), or registration fails and the page starts without offline support');
+    return;
+  }
+  add('ok', 'offline start: the page registers ' + sw.pathname, 'scope ' + scope + (allowed ? ', Service-Worker-Allowed: ' + allowed : ''));
 }
 
 function finish(checks) {

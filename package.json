@@ -22,6 +22,8 @@
   "exports": {
     "./host": "./src/host.js",
     "./engine": "./src/engine.js",
+    "./offline": "./src/offline.js",
+    "./offline-sw": "./src/offline-sw.js",
     "./layout": "./src/shared/layout.js",
     "./ring": "./src/shared/ring.js",
     "./manifest": "./src/shared/manifest.js",
